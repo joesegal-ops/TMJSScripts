@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Joblogic - Cancel Old Open Visits
 // @namespace    http://tampermonkey.net/
-// @version      2.12
-// @description  Loops through jobs in the list, finds open visits (New, Accepted, Travelling, On Site, Left Site) scheduled more than a week ago, and cancels them Collapses to a launcher button in the shared dock (drag to reorder).
+// @version      3.0
+// @description  Cancels visits still open on the jobs in the current Jobs list filter (default: closed jobs only, any date). Reads visit statuses from the list so only affected jobs are looked up. Collapses to a launcher button in the shared dock (drag to reorder).
 // @match        https://go.joblogic.com/Job
 // @match        https://go.joblogic.com/Job?*
 // @grant        none
@@ -104,38 +104,54 @@
     // ===== end shared dock =====
 
     const SCRIPT_ID = 'cancel-old-visits';
-    const SCRIPT_LABEL = '🗑 Cancel Old Visits';
+    const SCRIPT_LABEL = '🗑 Cancel Open Visits';
     const SCRIPT_COLOR = '#4c9f01';
-    const SCRIPT_DESC = 'Loops through the jobs list and cancels open visits (New, Accepted, Travelling, On Site, Left Site) scheduled more than a week ago. Apply a filter first, then Start.';
+    const SCRIPT_DESC = 'Cancels visits still open (New, Read, Not Sent, Accepted, Travelling, On Site, Left Site) on the jobs in the current list filter — by default only on closed jobs, any date. Reads visit statuses from the list itself, so only jobs that need it are looked up. Apply a filter first, then Start.';
 
     console.log('[JL-CancelVisits] Script loaded');
 
     // --- CONFIG ---
-    const DELAY_BETWEEN_JOBS = 800;
-    const DELAY_BETWEEN_CANCELS = 500;
+    const LIST_PAGE_SIZE = 2000;          // SearchJsonData honours big pages
+    const DELAY_BETWEEN_REQUESTS = 1400;  // Azure WAF pace (~100 req/min per IP)
+    const WAF_BACKOFF = [3000, 6000, 12000, 20000];
     const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
-    // Open visit status descriptions (matched against StatusDescription from API)
-    const OPEN_STATUS_NAMES = ['new', 'accepted', 'travelling', 'on site', 'left site'];
+    // Open visit statuses (matched against StatusDescription, lower-cased)
+    const OPEN_STATUS_NAMES = ['new', 'read', 'not sent', 'accepted', 'travelling', 'on site', 'left site'];
+    // Closed job status codes (from /api/Job/GetStatusesForDropdown):
+    // Y Completed, C Costed, S Reqs. Invoice, I Invoiced, X Cancelled, F Paid
+    const CLOSED_JOB_STATUS_IDS = ['Y', 'C', 'S', 'I', 'X', 'F'];
 
     // --- STATE ---
     let panel, logArea, startBtn, stopBtn, progressText;
     let running = false;
 
     // --- UI ---
+    function makeCheck(id, label, checked) {
+        const l = document.createElement('label');
+        l.style.cssText = 'margin-left:12px;font-size:11px;white-space:nowrap;';
+        const c = document.createElement('input');
+        c.type = 'checkbox';
+        c.id = id;
+        c.checked = checked;
+        l.appendChild(c);
+        l.appendChild(document.createTextNode(' ' + label));
+        return l;
+    }
+
     function createUI() {
         if (document.getElementById('jl-cancel-visits-panel')) return;
 
         panel = document.createElement('div');
         panel.id = 'jl-cancel-visits-panel';
         const container = document.createElement('div');
-        container.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;background:#1a1a2e;color:#eee;border-radius:8px;padding:16px;width:540px;max-height:80vh;display:flex;flex-direction:column;font-family:monospace;font-size:12px;box-shadow:0 4px 20px rgba(0,0,0,0.5);';
+        container.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;background:#1a1a2e;color:#eee;border-radius:8px;padding:16px;width:560px;max-height:80vh;display:flex;flex-direction:column;font-family:monospace;font-size:12px;box-shadow:0 4px 20px rgba(0,0,0,0.5);';
 
         const header = document.createElement('div');
         header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;';
         const title = document.createElement('strong');
         title.style.fontSize = '14px';
-        title.textContent = 'Cancel Old Open Visits';
+        title.textContent = 'Cancel Open Visits';
         const closeBtn = document.createElement('button');
         closeBtn.style.cssText = 'background:none;border:none;color:#eee;font-size:18px;cursor:pointer;';
         closeBtn.textContent = 'X';
@@ -147,11 +163,11 @@
         progressDiv.style.marginBottom = '10px';
         progressText = document.createElement('span');
         progressText.style.color = '#0fa';
-        progressText.textContent = 'Ready. Search for jobs on the Jobs page, then click Start.';
+        progressText.textContent = 'Ready. Filter the Jobs list, then click Start.';
         progressDiv.appendChild(progressText);
 
         const controlsDiv = document.createElement('div');
-        controlsDiv.style.marginBottom = '10px';
+        controlsDiv.style.cssText = 'margin-bottom:10px;display:flex;flex-wrap:wrap;align-items:center;row-gap:6px;';
         startBtn = document.createElement('button');
         startBtn.style.cssText = 'background:#0a8;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer;margin-right:8px;';
         startBtn.textContent = 'Start';
@@ -160,17 +176,11 @@
         stopBtn.style.cssText = 'background:#a33;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer;display:none;';
         stopBtn.textContent = 'Stop';
         stopBtn.addEventListener('click', () => { running = false; });
-        const dryLabel = document.createElement('label');
-        dryLabel.style.cssText = 'margin-left:12px;font-size:11px;';
-        const dryCheck = document.createElement('input');
-        dryCheck.type = 'checkbox';
-        dryCheck.id = 'jl-cancel-dryrun';
-        dryCheck.checked = true;
-        dryLabel.appendChild(dryCheck);
-        dryLabel.appendChild(document.createTextNode(' Dry Run (preview only)'));
         controlsDiv.appendChild(startBtn);
         controlsDiv.appendChild(stopBtn);
-        controlsDiv.appendChild(dryLabel);
+        controlsDiv.appendChild(makeCheck('jl-cancel-dryrun', 'Dry Run (preview only)', true));
+        controlsDiv.appendChild(makeCheck('jl-cancel-closedonly', 'Closed jobs only', true));
+        controlsDiv.appendChild(makeCheck('jl-cancel-olderweek', 'Only visits > 7 days old', false));
 
         logArea = document.createElement('div');
         logArea.style.cssText = 'flex:1;overflow-y:auto;max-height:50vh;background:#111;padding:8px;border-radius:4px;white-space:pre-wrap;line-height:1.5;';
@@ -203,176 +213,127 @@
         return new Promise(function (resolve) { setTimeout(resolve, ms); });
     }
 
+    // --- HTTP (paced, retries the Azure WAF's HTML 403s) ---
+    let lastRequestAt = 0;
+    async function jlFetch(url, opts) {
+        for (let attempt = 0; ; attempt++) {
+            const wait = lastRequestAt + DELAY_BETWEEN_REQUESTS - Date.now();
+            if (wait > 0) await sleep(wait);
+            lastRequestAt = Date.now();
+            const resp = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts || {}));
+            const ct = resp.headers.get('content-type') || '';
+            if (resp.status === 403 && !/json/i.test(ct) && attempt < WAF_BACKOFF.length && running) {
+                setProgress('Rate-limited — retrying in ' + WAF_BACKOFF[attempt] / 1000 + 's');
+                await sleep(WAF_BACKOFF[attempt]);
+                continue;
+            }
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            if (!/json/i.test(ct)) throw new Error('Non-JSON response — logged out of Joblogic?');
+            return resp.json();
+        }
+    }
+
+    function getCsrf() {
+        const el = document.querySelector('input[name="__RequestVerificationToken"]');
+        return el ? el.value : '';
+    }
+
     // --- HELPERS ---
 
-    // Collect job IDs from the currently visible DOM
-    function getJobsFromDOM() {
-        var links = document.querySelectorAll('a[href*="/Job/Detail/"]');
-        var jobs = [];
-        var seen = {};
-        links.forEach(function (a) {
-            var match = a.href.match(/Detail\/(\d+)/);
-            if (match && !seen[match[1]]) {
-                seen[match[1]] = true;
-                var row = a.closest('tr');
-                var jobNo = row ? row.querySelector('td')?.textContent?.trim() : '';
-                jobs.push({ id: match[1], jobNo: jobNo });
-            }
-        });
-        return jobs;
-    }
-
-    // Find the Vue paging component
-    function getPagingVue() {
-        var found = null;
-        document.querySelectorAll('*').forEach(function (el) {
-            if (el.__vue__?.$options?.name === 'jl-paging' && !found) found = el.__vue__;
-        });
-        return found;
-    }
-
-    // Navigate pager and collect all job IDs across all pages
-    async function collectAllJobs() {
-        var allJobs = [];
-        var seen = {};
-
-        var paging = getPagingVue();
-        if (!paging) {
-            log('No paging component found - collecting from current page only', '#fa0');
-            return getJobsFromDOM();
+    // The Job list's filter component (parent of jl-paging) builds the exact
+    // SearchJsonData body for the current filter via getMappedParams().
+    function getSearchParams() {
+        let paging = null;
+        for (const el of document.querySelectorAll('*')) {
+            if (el.__vue__?.$options?.name === 'jl-paging') { paging = el.__vue__; break; }
         }
+        let vm = paging && paging.$parent;
+        while (vm && typeof vm.getMappedParams !== 'function') vm = vm.$parent;
+        if (!vm) return null;
+        return JSON.parse(JSON.stringify(vm.getMappedParams()));
+    }
 
-        var totalPages = paging.pager?.totalPages || 1;
-        var totalCount = paging.totalCount || 0;
-        log('Found ' + totalCount + ' jobs across ' + totalPages + ' pages', '#0af');
-
-        for (var page = 1; page <= totalPages && running; page++) {
-            setProgress('Collecting jobs: page ' + page + '/' + totalPages + ' (' + allJobs.length + ' so far)');
-
-            if (page > 1) {
-                paging.onPageClick(page);
-                var waited = 0;
-                while (waited < 5000) {
-                    await sleep(500);
-                    waited += 500;
-                    var check = getJobsFromDOM();
-                    if (check.length > 0 && !seen[check[0].id]) break;
-                }
-            }
-
-            var pageJobs = getJobsFromDOM();
-            var newJobs = 0;
-            pageJobs.forEach(function (j) {
-                if (!seen[j.id]) {
-                    seen[j.id] = true;
-                    allJobs.push(j);
-                    newJobs++;
-                }
+    // Pull every job row in the current filter, in big pages. Each row carries
+    // Visits[] = [{StatusId, StatusDescription, EngineerName, ...}] (no visit id/date).
+    async function collectAllJobRows() {
+        const params = getSearchParams();
+        if (!params) throw new Error('Could not read the Jobs list filter — are you on the Jobs page?');
+        const rows = [];
+        const seen = new Set();
+        let page = 1, total = Infinity;
+        while (rows.length < total && running) {
+            setProgress('Reading job list… ' + rows.length + (isFinite(total) ? '/' + total : ''));
+            const body = Object.assign({}, params, { PageIndex: page, PageSize: LIST_PAGE_SIZE });
+            const data = await jlFetch('/api/Job/SearchJsonData', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    '__RequestVerificationToken': getCsrf()
+                },
+                body: JSON.stringify(body)
             });
-
-            log('Page ' + page + '/' + totalPages + ': ' + newJobs + ' new jobs (total: ' + allJobs.length + ')');
-
-            if (newJobs === 0 && page < totalPages) {
-                log('Retrying page ' + page + '...', '#fa0');
-                paging.onPageClick(page);
-                await sleep(3000);
-                pageJobs = getJobsFromDOM();
-                pageJobs.forEach(function (j) {
-                    if (!seen[j.id]) {
-                        seen[j.id] = true;
-                        allJobs.push(j);
-                        newJobs++;
-                    }
-                });
-                log('Retry: ' + newJobs + ' new jobs (total: ' + allJobs.length + ')');
-                if (newJobs === 0) {
-                    log('Still no new jobs, stopping collection', '#888');
-                    break;
-                }
+            if (data.success === false) throw new Error('Job search failed: ' + (data.errors || []).join('; '));
+            const ad = data.AdditionalData || {};
+            const jobs = ad.Jobs || [];
+            total = ad.TotalCount || 0;
+            for (const j of jobs) {
+                if (!seen.has(j.Id)) { seen.add(j.Id); rows.push(j); }
             }
+            log('List page ' + page + ': ' + jobs.length + ' jobs (' + rows.length + '/' + total + ')');
+            if (!jobs.length) break;
+            page++;
         }
-
-        paging.onPageClick(1);
-        return allJobs;
+        return rows;
     }
 
-    // Fetch visits for a job using the real Joblogic API
+    function isOpenStatus(desc) {
+        return OPEN_STATUS_NAMES.indexOf(String(desc || '').trim().toLowerCase()) !== -1;
+    }
+
+    // Does the list row show (or possibly hide) an open visit?
+    function rowNeedsLookup(row) {
+        const listed = row.Visits || [];
+        if (listed.some(v => isOpenStatus(v.StatusDescription))) return 'open';
+        // The list can show fewer visits than NoOfVisits — check those jobs properly.
+        if ((row.NoOfVisits || 0) > listed.length) return 'unlisted';
+        return null;
+    }
+
+    // Fetch visits for a job (has Id, StartDate, CanCancel)
     async function fetchVisitsForJob(jobId) {
-        var resp = await fetch('/api/Visit/GetVisitsJson?jobId=' + jobId + '&isActive=true&pageIndex=1&pageSize=100', {
-            method: 'GET',
-            credentials: 'same-origin',
+        const data = await jlFetch('/api/Visit/GetVisitsJson?jobId=' + jobId + '&isActive=true&pageIndex=1&pageSize=200', {
             headers: { 'X-Requested-With': 'XMLHttpRequest' }
         });
-
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-
-        var data = await resp.json();
         return (data.AdditionalData && data.AdditionalData.Visits) ? data.AdditionalData.Visits : [];
     }
 
-    // Cancel a visit using the real Joblogic API
+    // Cancel a visit
     async function cancelVisit(visitId, jobId) {
-        var resp = await fetch('/api/Visit/CancelVirtualVisit', {
+        const result = await jlFetch('/api/Visit/CancelVirtualVisit', {
             method: 'POST',
-            credentials: 'same-origin',
             headers: {
                 'Content-Type': 'application/json',
                 'X-Requested-With': 'XMLHttpRequest'
             },
             body: JSON.stringify({ id: visitId, jobId: parseInt(jobId) })
+        }).catch(function (e) {
+            if (/Non-JSON/.test(e.message)) return {};
+            throw e;
         });
-
-        if (!resp.ok) throw new Error('HTTP ' + resp.status + ': ' + resp.statusText);
-        var result = await resp.json().catch(function () { return {}; });
         if (result.success === false) {
             throw new Error(result.Message || result.errors?.join(', ') || 'API returned failure');
         }
         return result;
     }
 
-    // Check if a visit is "open" based on its StatusDescription
-    function isOpenVisit(visit) {
-        var desc = (visit.StatusDescription || '').trim().toLowerCase();
-        return OPEN_STATUS_NAMES.indexOf(desc) !== -1;
-    }
-
-    // Parse DD/MM/YYYY HH:mm date format from the API
+    // Parse DD/MM/YYYY[ HH:mm] from the API
     function parseVisitDate(dateStr) {
         if (!dateStr) return null;
-
-        // Handle DD/MM/YYYY HH:mm format
-        var match = dateStr.match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})$/);
-        if (match) {
-            return new Date(
-                parseInt(match[3]),     // year
-                parseInt(match[2]) - 1, // month (0-indexed)
-                parseInt(match[1]),     // day
-                parseInt(match[4]),     // hours
-                parseInt(match[5])      // minutes
-            );
-        }
-
-        // Handle DD/MM/YYYY without time
-        var dateOnly = dateStr.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-        if (dateOnly) {
-            return new Date(
-                parseInt(dateOnly[3]),
-                parseInt(dateOnly[2]) - 1,
-                parseInt(dateOnly[1])
-            );
-        }
-
-        // Fallback
-        var d = new Date(dateStr);
+        const m = String(dateStr).match(/^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}):(\d{2}))?$/);
+        if (m) return new Date(+m[3], +m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0));
+        const d = new Date(dateStr);
         return isNaN(d.getTime()) ? null : d;
-    }
-
-    // Check if a visit date is more than one week ago
-    function isOlderThanOneWeek(visitDate) {
-        if (!visitDate) return false;
-        var now = new Date();
-        var diff = now.getTime() - visitDate.getTime();
-        return diff > ONE_WEEK_MS;
     }
 
     // --- MAIN PROCESS ---
@@ -384,120 +345,94 @@
         stopBtn.style.display = 'inline-block';
         logArea.innerHTML = '';
 
-        var dryRun = document.getElementById('jl-cancel-dryrun').checked;
+        const dryRun = document.getElementById('jl-cancel-dryrun').checked;
+        const closedOnly = document.getElementById('jl-cancel-closedonly').checked;
+        const olderWeek = document.getElementById('jl-cancel-olderweek').checked;
+        const cutoff = new Date(Date.now() - ONE_WEEK_MS);
+
         log(dryRun ? 'DRY RUN MODE - No changes will be made' : 'LIVE MODE - Visits will be cancelled!', dryRun ? '#ff0' : '#f55');
         log('Open statuses: ' + OPEN_STATUS_NAMES.join(', '), '#888');
+        log('Jobs: ' + (closedOnly ? 'closed only (' + CLOSED_JOB_STATUS_IDS.join(',') + ')' : 'any status')
+            + ' | Visits: ' + (olderWeek ? 'scheduled before ' + cutoff.toLocaleDateString('en-GB') : 'any date'), '#888');
+
+        let visitsCancelled = 0, cantCancel = 0, errors = 0, lookedUp = 0;
 
         try {
-            // Step 1: Collect all job IDs from all pages
-            log('Collecting job IDs from all pages...', '#0af');
-            var allJobs = await collectAllJobs();
-
+            // Step 1: read the whole filtered list (visit statuses come with it)
+            const rows = await collectAllJobRows();
             if (!running) { log('Stopped by user.', '#f55'); return; }
-            log('Total unique jobs: ' + allJobs.length, '#0fa');
+            if (!rows.length) { log('No jobs in the current filter.', '#f55'); return; }
 
-            if (allJobs.length === 0) {
-                log('No jobs found! Make sure you are on the Jobs page with search results visible.', '#f55');
-                return;
+            // Step 2: pre-filter from the list
+            const inScope = closedOnly ? rows.filter(r => CLOSED_JOB_STATUS_IDS.indexOf(r.StatusId) !== -1) : rows;
+            const candidates = [];
+            let unlisted = 0;
+            for (const r of inScope) {
+                const why = rowNeedsLookup(r);
+                if (why) { candidates.push(r); if (why === 'unlisted') unlisted++; }
             }
-
-            // Step 2: Process each job
-            var jobsProcessed = 0;
-            var visitsCancelled = 0;
-            var jobsNoOpenVisits = 0;
-            var errors = 0;
-            var cutoffDate = new Date(Date.now() - ONE_WEEK_MS);
-
-            log('Cutoff date: ' + cutoffDate.toLocaleDateString('en-GB') + ' (visits before this will be cancelled)', '#0af');
+            log('Jobs in filter: ' + rows.length + (closedOnly ? ' | closed: ' + inScope.length : ''), '#0af');
+            log('Jobs to check: ' + candidates.length + ' (' + (candidates.length - unlisted) + ' show an open visit, '
+                + unlisted + ' have visits the list doesn\'t show)', '#0fa');
             log('');
 
-            for (var i = 0; i < allJobs.length; i++) {
-                var job = allJobs[i];
-                if (!running) { log('Stopped by user.', '#f55'); break; }
-
-                jobsProcessed++;
-                setProgress('Processing ' + jobsProcessed + '/' + allJobs.length + ': ' + job.jobNo);
-
+            // Step 3: look up only those jobs and cancel their open visits
+            for (let i = 0; i < candidates.length && running; i++) {
+                const job = candidates[i];
+                setProgress('Checking ' + (i + 1) + '/' + candidates.length + ': ' + job.JobNumber);
                 try {
-                    var visits = await fetchVisitsForJob(job.id);
-
-                    if (!visits || visits.length === 0) {
-                        log(job.jobNo + ' - no visits', '#666');
-                        jobsNoOpenVisits++;
+                    const visits = await fetchVisitsForJob(job.Id);
+                    lookedUp++;
+                    const targets = visits.filter(v => {
+                        if (!isOpenStatus(v.StatusDescription)) return false;
+                        if (!olderWeek) return true;
+                        const d = parseVisitDate(v.StartDate);
+                        return d && d < cutoff;
+                    });
+                    if (!targets.length) {
+                        log(job.JobNumber + ' (' + job.StatusDescription + ') - nothing to cancel', '#666');
                         continue;
                     }
+                    log(job.JobNumber + ' (' + job.StatusDescription + ') - ' + targets.length + ' open visit(s)', '#fa0');
 
-                    // Filter for open visits that are older than one week
-                    var openOldVisits = [];
-                    var openRecentCount = 0;
-
-                    for (var v = 0; v < visits.length; v++) {
-                        var visit = visits[v];
-                        if (isOpenVisit(visit)) {
-                            var visitDate = parseVisitDate(visit.StartDate);
-                            if (visitDate && isOlderThanOneWeek(visitDate)) {
-                                openOldVisits.push(visit);
-                            } else {
-                                openRecentCount++;
-                            }
-                        }
-                    }
-
-                    if (openOldVisits.length === 0) {
-                        if (openRecentCount > 0) {
-                            log(job.jobNo + ' - ' + visits.length + ' visit(s), ' + openRecentCount + ' open but recent', '#666');
-                        } else {
-                            log(job.jobNo + ' - ' + visits.length + ' visit(s), none are old & open', '#666');
-                        }
-                        jobsNoOpenVisits++;
-                        continue;
-                    }
-
-                    log(job.jobNo + ' - ' + openOldVisits.length + ' old open visit(s) to cancel', '#fa0');
-
-                    for (var v = 0; v < openOldVisits.length; v++) {
-                        var visit = openOldVisits[v];
+                    for (const visit of targets) {
                         if (!running) break;
+                        const d = parseVisitDate(visit.StartDate);
+                        log('  Visit #' + visit.Id + ' | ' + visit.EngineerName + ' | ' + visit.StatusDescription
+                            + ' | ' + (d ? d.toLocaleDateString('en-GB') : visit.StartDate), '#fff');
 
-                        var visitDate = parseVisitDate(visit.StartDate);
-                        var dateStr = visitDate ? visitDate.toLocaleDateString('en-GB') : visit.StartDate;
-
-                        log('  Visit #' + visit.Id + ' | ' + visit.EngineerName + ' | Status: ' + visit.StatusDescription + ' | Date: ' + dateStr, '#fff');
-
-                        if (!dryRun) {
-                            if (!visit.CanCancel) {
-                                log('    SKIPPED - API says CanCancel=false', '#fa0');
-                                continue;
-                            }
-                            try {
-                                await cancelVisit(visit.Id, job.id);
-                                log('    Cancelled OK', '#0fa');
-                                visitsCancelled++;
-                            } catch (e) {
-                                log('    ERROR cancelling: ' + e.message, '#f55');
-                                errors++;
-                            }
-                            await sleep(DELAY_BETWEEN_CANCELS);
-                        } else {
-                            log('    [DRY RUN] Would cancel' + (visit.CanCancel ? '' : ' (NOTE: CanCancel=false, may fail)'), '#ff0');
+                        if (!visit.CanCancel) {
+                            log('    SKIPPED - Joblogic says it can\'t be cancelled', '#fa0');
+                            cantCancel++;
+                            continue;
+                        }
+                        if (dryRun) {
+                            log('    [DRY RUN] Would cancel', '#ff0');
                             visitsCancelled++;
+                            continue;
+                        }
+                        try {
+                            await cancelVisit(visit.Id, job.Id);
+                            log('    Cancelled OK', '#0fa');
+                            visitsCancelled++;
+                        } catch (e) {
+                            log('    ERROR cancelling: ' + e.message, '#f55');
+                            errors++;
                         }
                     }
-
                 } catch (e) {
-                    log(job.jobNo + ' - ERROR: ' + e.message, '#f55');
+                    log(job.JobNumber + ' - ERROR: ' + e.message, '#f55');
                     errors++;
                 }
-
-                await sleep(DELAY_BETWEEN_JOBS);
             }
+            if (!running) log('Stopped by user.', '#f55');
 
             // Summary
             log('');
             log('========== SUMMARY ==========', '#0fa');
-            log('Jobs processed: ' + jobsProcessed + '/' + allJobs.length, '#0fa');
-            log('Jobs with no old open visits: ' + jobsNoOpenVisits, '#888');
-            log('Visits cancelled: ' + visitsCancelled, visitsCancelled > 0 ? '#0fa' : '#888');
+            log('Jobs in filter: ' + rows.length + ' | looked up: ' + lookedUp + '/' + candidates.length, '#0fa');
+            log((dryRun ? 'Visits that would be cancelled: ' : 'Visits cancelled: ') + visitsCancelled, visitsCancelled > 0 ? '#0fa' : '#888');
+            log('Skipped (can\'t cancel): ' + cantCancel, cantCancel > 0 ? '#fa0' : '#888');
             log('Errors: ' + errors, errors > 0 ? '#f55' : '#0fa');
             if (dryRun) log('(Dry run - no actual changes were made)', '#ff0');
             setProgress('Complete!');
