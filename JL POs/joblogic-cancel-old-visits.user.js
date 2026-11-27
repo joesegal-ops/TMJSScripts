@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Cancel Old Open Visits
 // @namespace    http://tampermonkey.net/
-// @version      3.0
+// @version      3.1
 // @description  Cancels visits still open on the jobs in the current Jobs list filter (default: closed jobs only, any date). Reads visit statuses from the list so only affected jobs are looked up. Collapses to a launcher button in the shared dock (drag to reorder).
 // @match        https://go.joblogic.com/Job
 // @match        https://go.joblogic.com/Job?*
@@ -308,18 +308,18 @@
         return (data.AdditionalData && data.AdditionalData.Visits) ? data.AdditionalData.Visits : [];
     }
 
-    // Cancel a visit
+    // Cancel a visit — same call as the Cancel action on the job's Visits tab.
+    // (CancelVirtualVisit is only for team "virtual" visits: on a normal visit it
+    // returns success:true and changes nothing.) Needs the anti-forgery header,
+    // else HTTP 400. Visit cancellation reasons are "Not Required" on this tenant.
     async function cancelVisit(visitId, jobId) {
-        const result = await jlFetch('/api/Visit/CancelVirtualVisit', {
+        const url = '/api/Visit/JobCancelVisit/' + visitId + '?jobId=' + jobId + '&pageSize=200&pageIndex=1';
+        const result = await jlFetch(url, {
             method: 'POST',
             headers: {
-                'Content-Type': 'application/json',
-                'X-Requested-With': 'XMLHttpRequest'
-            },
-            body: JSON.stringify({ id: visitId, jobId: parseInt(jobId) })
-        }).catch(function (e) {
-            if (/Non-JSON/.test(e.message)) return {};
-            throw e;
+                'X-Requested-With': 'XMLHttpRequest',
+                '__RequestVerificationToken': getCsrf()
+            }
         });
         if (result.success === false) {
             throw new Error(result.Message || result.errors?.join(', ') || 'API returned failure');
@@ -394,6 +394,7 @@
                         continue;
                     }
                     log(job.JobNumber + ' (' + job.StatusDescription + ') - ' + targets.length + ' open visit(s)', '#fa0');
+                    const sent = [];
 
                     for (const visit of targets) {
                         if (!running) break;
@@ -413,11 +414,27 @@
                         }
                         try {
                             await cancelVisit(visit.Id, job.Id);
-                            log('    Cancelled OK', '#0fa');
-                            visitsCancelled++;
+                            sent.push(visit.Id);
                         } catch (e) {
                             log('    ERROR cancelling: ' + e.message, '#f55');
                             errors++;
+                        }
+                    }
+
+                    // Joblogic can answer success:true without changing anything,
+                    // so re-read the job's visits and count only real cancellations.
+                    if (sent.length) {
+                        const after = await fetchVisitsForJob(job.Id);
+                        for (const id of sent) {
+                            const now = after.find(v => v.Id === id);
+                            const st = now ? now.StatusDescription : 'not found';
+                            if (/^cancel/i.test(st)) {
+                                log('    #' + id + ' Cancelled OK', '#0fa');
+                                visitsCancelled++;
+                            } else {
+                                log('    #' + id + ' NOT cancelled - Joblogic still shows: ' + st, '#f55');
+                                errors++;
+                            }
                         }
                     }
                 } catch (e) {
