@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Cancel Old Open Visits
 // @namespace    http://tampermonkey.net/
-// @version      3.1
+// @version      3.2
 // @description  Cancels visits still open on the jobs in the current Jobs list filter (default: closed jobs only, any date). Reads visit statuses from the list so only affected jobs are looked up. Collapses to a launcher button in the shared dock (drag to reorder).
 // @match        https://go.joblogic.com/Job
 // @match        https://go.joblogic.com/Job?*
@@ -106,6 +106,7 @@
     const SCRIPT_ID = 'cancel-old-visits';
     const SCRIPT_LABEL = '🗑 Cancel Open Visits';
     const SCRIPT_COLOR = '#4c9f01';
+    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '3.2';
     const SCRIPT_DESC = 'Cancels visits still open (New, Read, Not Sent, Accepted, Travelling, On Site, Left Site) on the jobs in the current list filter — by default only on closed jobs, any date. Reads visit statuses from the list itself, so only jobs that need it are looked up. Apply a filter first, then Start.';
 
     console.log('[JL-CancelVisits] Script loaded');
@@ -151,7 +152,7 @@
         header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;';
         const title = document.createElement('strong');
         title.style.fontSize = '14px';
-        title.textContent = 'Cancel Open Visits';
+        title.textContent = 'Cancel Open Visits v' + SCRIPT_VERSION;
         const closeBtn = document.createElement('button');
         closeBtn.style.cssText = 'background:none;border:none;color:#eee;font-size:18px;cursor:pointer;';
         closeBtn.textContent = 'X';
