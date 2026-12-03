@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Cancel Old Open Visits
 // @namespace    http://tampermonkey.net/
-// @version      3.2
+// @version      3.3
 // @description  Cancels visits still open on the jobs in the current Jobs list filter (default: closed jobs only, any date). Reads visit statuses from the list so only affected jobs are looked up. Collapses to a launcher button in the shared dock (drag to reorder).
 // @match        https://go.joblogic.com/Job
 // @match        https://go.joblogic.com/Job?*
@@ -106,7 +106,7 @@
     const SCRIPT_ID = 'cancel-old-visits';
     const SCRIPT_LABEL = '🗑 Cancel Open Visits';
     const SCRIPT_COLOR = '#4c9f01';
-    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '3.2';
+    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '3.3';
     const SCRIPT_DESC = 'Cancels visits still open (New, Read, Not Sent, Accepted, Travelling, On Site, Left Site) on the jobs in the current list filter — by default only on closed jobs, any date. Reads visit statuses from the list itself, so only jobs that need it are looked up. Apply a filter first, then Start.';
 
     console.log('[JL-CancelVisits] Script loaded');
@@ -337,6 +337,108 @@
         return isNaN(d.getTime()) ? null : d;
     }
 
+    // --- JOB STATUS RESTORE ---
+    // Cancelling the last open visit on a closed job makes Joblogic flip the job
+    // back to "New Job" (DateComplete is kept). After cancelling we re-read the
+    // job and, if its status moved, put it back via the job edit form.
+
+    // Job detail page HTML (paced like every other request)
+    async function fetchJobPage(jobId) {
+        for (let attempt = 0; ; attempt++) {
+            const wait = lastRequestAt + DELAY_BETWEEN_REQUESTS - Date.now();
+            if (wait > 0) await sleep(wait);
+            lastRequestAt = Date.now();
+            const resp = await fetch('/Job/Detail/' + jobId, { credentials: 'same-origin' });
+            if (resp.status === 403 && attempt < WAF_BACKOFF.length) { await sleep(WAF_BACKOFF[attempt]); continue; }
+            if (!resp.ok) throw new Error('Job page HTTP ' + resp.status);
+            return resp.text();
+        }
+    }
+
+    // The job's state object embedded in its detail page
+    function extractJobState(html, jobId) {
+        const i = html.indexOf('"Id":' + jobId);
+        if (i < 0) throw new Error('job data not found on the job page');
+        let depth = 0, start = -1;
+        for (let p = i; p >= 0; p--) {
+            const c = html[p];
+            if (c === '}') depth++;
+            else if (c === '{') { if (depth === 0) { start = p; break; } depth--; }
+        }
+        let d = 0, inStr = false, esc = false, end = -1;
+        for (let j = start; j < html.length; j++) {
+            const c = html[j];
+            if (esc) { esc = false; continue; }
+            if (c === '\\') { esc = true; continue; }
+            if (c === '"') { inStr = !inStr; continue; }
+            if (inStr) continue;
+            if (c === '{') d++;
+            else if (c === '}') { d--; if (d === 0) { end = j + 1; break; } }
+        }
+        if (start < 0 || end < 0) throw new Error('job data not parseable');
+        return JSON.parse(html.slice(start, end));
+    }
+
+    // Re-post the job's own edit form with only StatusId changed
+    async function postJobStatus(html, job, statusId) {
+        const tm = html.match(/name="__RequestVerificationToken"[^>]*value="([^"]+)"/);
+        const token = tm ? tm[1] : getCsrf();
+        const e = [];
+        const push = (k, v) => e.push([k, v == null ? '' : String(v)]);
+        push('Id', job.Id);
+        push('AssignedToUserId', job.AssignedToUserId);
+        const tags = Array.isArray(job.TagIds) ? job.TagIds
+            : (Array.isArray(job.Tags) ? job.Tags.map(t => t.Id || t.TagId || t) : []);
+        tags.map(String).forEach((id, i) => push('TagIds[' + i + ']', id));
+        push('TradeId', job.TradeId);
+        push('IsRecuring', job.IsRecuring);
+        push('JobTypeId', job.JobTypeId);
+        push('StatusId', statusId);
+        for (const k of ['Description', 'DateLogged', 'AppointmentDate', 'TargetCompletionDate', 'DateComplete',
+            'TargetAttendanceDate', 'NextContactDate']) push(k, job[k]);
+        const fc = job.JobFaultCode || {};
+        for (const k of ['ReportedFaultCodeId', 'ReportedFaultCodeName', 'ReportedSubFaultCodeId', 'ReportedSubFaultCodeName',
+            'ActualFaultCodeId', 'ActualFaultCodeName', 'ActualSubFaultCodeId', 'ActualSubFaultCodeName']) push('JobFaultCode[' + k + ']', fc[k]);
+        for (const k of ['JobCategoryId', 'PriorityId', 'OrderNumber', 'CustomReference', 'IsRequireApproval',
+            'CompletionTimeSinceOnSite', 'JobUserReferenceFieldValue', 'JobUserReferenceDropdownListValue',
+            'CustomerContractId', 'ProjectNumber', 'MilestoneId', 'ProjectMilestoneId', 'ProjectId',
+            'BaseCurrencyCode', 'BaseCurrencyName', 'ToCurrencyCode', 'ToCurrencyName', 'ConversionRate',
+            'ExchangeRateDate', 'IsEnabledMultipleCurrencies', 'PreferredCurrencyId', 'CustomerId',
+            'IsAssociatedCustomer']) push(k, job[k]);
+        const result = await jlFetch('/api/Job/EditDetail', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With': 'XMLHttpRequest',
+                'Accept': 'application/json',
+                '__RequestVerificationToken': token
+            },
+            body: e.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&')
+        });
+        if (result.success === false) throw new Error(result.Message || 'job save refused');
+    }
+
+    // Returns null if the status didn't move, else a description of what was done
+    async function restoreJobStatus(jobId, wantStatusId) {
+        const html = await fetchJobPage(jobId);
+        const job = extractJobState(html, jobId);
+        if (job.StatusId === wantStatusId) return null;
+        const movedTo = job.StatusId;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 2; attempt++) {   // a stray HTTP 400 clears on a fresh retry
+            try {
+                const h = attempt ? await fetchJobPage(jobId) : html;
+                await postJobStatus(h, attempt ? extractJobState(h, jobId) : job, wantStatusId);
+                lastErr = null;
+                break;
+            } catch (e) { lastErr = e; await sleep(2500); }
+        }
+        if (lastErr) throw new Error('Joblogic moved the job to ' + movedTo + ' and putting it back failed: ' + lastErr.message);
+        const check = extractJobState(await fetchJobPage(jobId), jobId);
+        if (check.StatusId !== wantStatusId) throw new Error('Joblogic moved the job to ' + movedTo + '; restore did not stick (now ' + check.StatusId + ')');
+        return movedTo;
+    }
+
     // --- MAIN PROCESS ---
 
     async function startProcess() {
@@ -356,7 +458,8 @@
         log('Jobs: ' + (closedOnly ? 'closed only (' + CLOSED_JOB_STATUS_IDS.join(',') + ')' : 'any status')
             + ' | Visits: ' + (olderWeek ? 'scheduled before ' + cutoff.toLocaleDateString('en-GB') : 'any date'), '#888');
 
-        let visitsCancelled = 0, cantCancel = 0, errors = 0, lookedUp = 0;
+        let visitsCancelled = 0, cantCancel = 0, errors = 0, lookedUp = 0, jobsRestored = 0;
+        const restoreFailed = [];
 
         try {
             // Step 1: read the whole filtered list (visit statuses come with it)
@@ -437,6 +540,21 @@
                                 errors++;
                             }
                         }
+
+                        // Put a closed job back if Joblogic reopened it.
+                        if (CLOSED_JOB_STATUS_IDS.indexOf(job.StatusId) !== -1) {
+                            try {
+                                const movedTo = await restoreJobStatus(job.Id, job.StatusId);
+                                if (movedTo) {
+                                    log('    Job had moved to ' + movedTo + ' - put back to ' + job.StatusDescription, '#0fa');
+                                    jobsRestored++;
+                                }
+                            } catch (e) {
+                                log('    JOB STATUS NOT RESTORED - ' + e.message + ' (set it back to ' + job.StatusDescription + ' by hand)', '#f55');
+                                restoreFailed.push(job.JobNumber);
+                                errors++;
+                            }
+                        }
                     }
                 } catch (e) {
                     log(job.JobNumber + ' - ERROR: ' + e.message, '#f55');
@@ -451,6 +569,8 @@
             log('Jobs in filter: ' + rows.length + ' | looked up: ' + lookedUp + '/' + candidates.length, '#0fa');
             log((dryRun ? 'Visits that would be cancelled: ' : 'Visits cancelled: ') + visitsCancelled, visitsCancelled > 0 ? '#0fa' : '#888');
             log('Skipped (can\'t cancel): ' + cantCancel, cantCancel > 0 ? '#fa0' : '#888');
+            if (!dryRun) log('Jobs reopened by Joblogic and put back: ' + jobsRestored, '#888');
+            if (restoreFailed.length) log('JOBS LEFT REOPENED - fix by hand: ' + restoreFailed.join(', '), '#f55');
             log('Errors: ' + errors, errors > 0 ? '#f55' : '#0fa');
             if (dryRun) log('(Dry run - no actual changes were made)', '#ff0');
             setProgress('Complete!');
