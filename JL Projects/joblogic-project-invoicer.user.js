@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Project Invoicer (bulk create → approve → email)
 // @namespace    http://tampermonkey.net/
-// @version      1.33
+// @version      1.34
 // @description  Paste a list of Jobs + PO numbers (a job cell may hold several comma-separated job numbers — each is tried in order until one has something to invoice, and the empty £0 draft Joblogic leaves behind for an already-invoiced job is deleted automatically). Works through them ONE AT A TIME (create invoice → set Customer Order Number to "PROJ | PO-XXXX - SITEID | WW Paid|Member Paid", SITEID auto-derived from the job's site and the payer read from the Monday item's Client column (YES = WW Paid) → set every line on a Project-type job to nominal "202 - Projects Income" → approve → email → then updates the matching Monday item (Finance Stat → "Invoiced", Price Est. ← invoice net) → next), so Stop always leaves you at a known job and Start resumes from there. Default DRY-RUN: composes each email and stops for you to review + Send; tick "Auto-send" to send unattended. Logos: a 3rd column with the UP quote number makes it a member-logo row — payer and the Monday update use every item with that UP Ref Number on the "Members' logos Wework" board (Financial Status → Invoiced, PO Number, moved to the Invoiced group). Outputs a TSV you can paste straight into Google Sheets. Collapses to a launcher in the shared dock.
 // @match        https://go.joblogic.com/Invoice
 // @match        https://go.joblogic.com/Invoice?*
@@ -231,10 +231,18 @@
         return { list: [email, AR_RECIPIENT], why: job.customerName };
     }
 
-    // Normalise PO so the reference is always "PO-<number>" regardless of how it was pasted.
+    // Normalise a WeWork-style PO to "PO-<number>" however it was pasted ("01054251",
+    // "po 01054251", "PO-01054251" all → "PO-01054251").
+    // Other customers use their OWN reference formats ("OUK056526" at Avis Budget Group),
+    // so anything that isn't a bare number or already PO-prefixed is passed through
+    // verbatim — forcing "PO-" onto it put a wrong reference on the invoice and broke the
+    // Monday lookup, which matches on this same value.
     function formatPO(raw) {
-        const cleaned = String(raw || '').trim().replace(/^PO[-\s:]*/i, '');
-        return 'PO-' + cleaned;
+        const t = String(raw || '').trim();
+        if (!t) return '';
+        if (/^PO[-\s:]*/i.test(t)) return 'PO-' + t.replace(/^PO[-\s:]*/i, '');
+        if (/^\d+$/.test(t)) return 'PO-' + t;
+        return t;
     }
     // WeWork: "PROJ | PO-01054251 - 8DEVON | WW Paid" — the SITE code, because WeWork is one
     // customer across many buildings and their payments team keys on the building; plus the
