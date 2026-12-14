@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Project Invoicer (bulk create → approve → email)
 // @namespace    http://tampermonkey.net/
-// @version      1.34
+// @version      1.36
 // @description  Paste a list of Jobs + PO numbers (a job cell may hold several comma-separated job numbers — each is tried in order until one has something to invoice, and the empty £0 draft Joblogic leaves behind for an already-invoiced job is deleted automatically). Works through them ONE AT A TIME (create invoice → set Customer Order Number to "PROJ | PO-XXXX - SITEID | WW Paid|Member Paid", SITEID auto-derived from the job's site and the payer read from the Monday item's Client column (YES = WW Paid) → set every line on a Project-type job to nominal "202 - Projects Income" → approve → email → then updates the matching Monday item (Finance Stat → "Invoiced", Price Est. ← invoice net) → next), so Stop always leaves you at a known job and Start resumes from there. Default DRY-RUN: composes each email and stops for you to review + Send; tick "Auto-send" to send unattended. Logos: a 3rd column with the UP quote number makes it a member-logo row — payer and the Monday update use every item with that UP Ref Number on the "Members' logos Wework" board (Financial Status → Invoiced, PO Number, moved to the Invoiced group). Outputs a TSV you can paste straight into Google Sheets. Collapses to a launcher in the shared dock.
 // @match        https://go.joblogic.com/Invoice
 // @match        https://go.joblogic.com/Invoice?*
@@ -166,7 +166,7 @@
     function clearState() { localStorage.removeItem(STATE_KEY); }
 
     // --- UI refs ---
-    let panel, inputArea, autoSendCheck, skipEmailCheck, mondayCheck, startBtn, stopBtn, resetBtn, copyBtn, nextBtn, refillBtn, logArea, progressText, resultsArea;
+    let panel, inputArea, autoSendCheck, skipEmailCheck, mondayCheck, replaceDraftsCheck, startBtn, stopBtn, resetBtn, copyBtn, nextBtn, refillBtn, logArea, progressText, resultsArea;
 
     // =======================================================================
     // Helpers
@@ -642,18 +642,62 @@
         return true;
     }
 
-    // All standard/project invoices on a job, via the SearchInvoice API.
-    // Fields confirmed on live data: TotalExcludingVatDecimal, OrderNumber.
-    async function searchJobInvoices(jobId) {
+    // Draft invoices already sitting on a job, exactly as the job page's "Add invoice"
+    // button reads them. Shape: AdditionalData.InvoiceDrafts[] = { Id, InvoiceNumber:"Draft",
+    // DateRaised, TotalIncludingVat, GrandTotal }.
+    async function fetchJobDrafts(jobId) {
+        const r = await fetch('/Invoice/GetDraftInvoices?jobId=' + encodeURIComponent(jobId), {
+            credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        if (!r.ok) throw new Error('GetDraftInvoices HTTP ' + r.status);
+        const j = await r.json();
+        return ((j.AdditionalData || {}).InvoiceDrafts) || [];
+    }
+
+    // A job that already carries a draft invoice can't just be invoiced again: Joblogic's
+    // own UI stops and offers the draft-selection modal instead of creating, and the job's
+    // costs are already claimed by that draft, so a straight /Invoice/Create comes back
+    // empty. Bin the old draft first so the run gets a clean, current invoice.
+    // DESTRUCTIVE — the draft's lines go with it, so every deletion is logged and flagged.
+    async function clearExistingDrafts(job) {
+        let drafts = [];
+        try { drafts = await fetchJobDrafts(job.jobId); }
+        catch (e) { log(`    \u26a0 couldn't check ${job.jobNumber} for existing drafts (${e.message}) \u2014 carrying on`, '#fd0'); return; }
+        if (!drafts.length) return;
+        for (const d of drafts) {
+            const what = `#${d.Id} ${d.GrandTotal || d.TotalIncludingVat || ''} raised ${d.DateRaised || '?'}`.replace(/\s+/g, ' ').trim();
+            try {
+                await deleteDraftInvoice(d.Id);
+                (job.replacedDrafts = job.replacedDrafts || []).push(what);
+                log(`    deleted existing draft ${what} \u2014 creating a fresh invoice`, '#fd0');
+            } catch (e) {
+                (job.strayDrafts = job.strayDrafts || []).push(d.Id);
+                log(`    \u26a0 could not delete existing draft ${what}: ${e.message} \u2014 delete it manually, this job may invoice as \u00a30`, '#f80');
+            }
+            await sleep(DELAY);
+        }
+    }
+
+    // One tab of the SearchInvoice API for a job.
+    // SelectedTab is an ENUM, not a name: 0 = approved, 1 = drafts. The old
+    // 'ALL_INVOICES' string never bound and silently fell back to 0, so the draft
+    // this script had just created was invisible to it.
+    // A Project job bills as a "Schedule Of Rates" invoice, not a Standard one, so
+    // includeSORInvoices must be on — with it off this returned nothing whatsoever
+    // for a PROJ job (verified live: 002897 on PROJ0002789 is Type "Schedule Of Rates").
+    // Fields confirmed on live data: TotalExcludingVatDecimal, OrderNumber, IsDraft.
+    const INV_TAB_APPROVED = '0';
+    const INV_TAB_DRAFT = '1';
+    async function searchInvoiceTab(jobId, tab) {
         const payload = {
             ProjectId: '', IsProjectInvoicesPage: 'false', RequireSummary: 'false',
             searchTerm: '', JobId: String(jobId || ''), PPMContractId: '', HireContractId: '',
             CustomerId: '', SiteId: '', PageSize: '25', PageIndex: '1', OrderBy: '0',
             startDate: '', endDate: '', paymentDueStartDate: '', paymentDueEndDate: '',
-            SelectedTab: 'ALL_INVOICES', TagIds: '', excludeTagIds: '', batchIds: '',
+            SelectedTab: tab, TagIds: '', excludeTagIds: '', batchIds: '',
             InvoicePaymentStatusIds: '', EmailStatusIds: '',
-            includeStandardInvoices: 'true', includePPMInvoices: 'false', includeSORInvoices: 'false',
-            includeCGroupInvoices: 'false', includeRelatedJobInvoices: 'false',
+            includeStandardInvoices: 'true', includePPMInvoices: 'false', includeSORInvoices: 'true',
+            includeCGroupInvoices: 'true', includeRelatedJobInvoices: 'false',
             includeHireInvoices: 'false', includeProjectInvoices: 'true',
         };
         const fd = new FormData();
@@ -665,6 +709,21 @@
         if (!r.ok) throw new Error('SearchInvoice HTTP ' + r.status);
         const j = await r.json();
         return ((j.AdditionalData || {}).Invoices) || [];
+    }
+
+    // Every invoice on the job, approved AND draft, deduped by Id.
+    async function searchJobInvoices(jobId) {
+        const [approved, drafts] = await Promise.all([
+            searchInvoiceTab(jobId, INV_TAB_APPROVED),
+            searchInvoiceTab(jobId, INV_TAB_DRAFT),
+        ]);
+        const seen = {};
+        return approved.concat(drafts).filter(x => {
+            const k = String(x.Id);
+            if (seen[k]) return false;
+            seen[k] = true;
+            return true;
+        });
     }
 
     // The ex-VAT total of ONE specific invoice — no fallback to other invoices on the job.
@@ -686,8 +745,14 @@
         const exact = invs.find(x => String(x.Id) === String(invoiceId));
         let chosen = (exact && Number(exact.TotalExcludingVatDecimal) > 0) ? exact : null;
         if (!chosen) {
-            const top = invs.reduce((b, x) => ((Number(x.TotalExcludingVatDecimal) || 0) > (Number(b.TotalExcludingVatDecimal) || 0) ? x : b), invs[0]);
-            chosen = (Number(top.TotalExcludingVatDecimal) || 0) > 0 ? top : (exact || top);
+            // Approved invoices only — a draft is not "the real prior invoice".
+            const real = invs.filter(x => !x.IsDraft);
+            if (real.length) {
+                const top = real.reduce((b, x) => ((Number(x.TotalExcludingVatDecimal) || 0) > (Number(b.TotalExcludingVatDecimal) || 0) ? x : b), real[0]);
+                chosen = (Number(top.TotalExcludingVatDecimal) || 0) > 0 ? top : (exact || top);
+            } else {
+                chosen = exact || invs[0];
+            }
         }
         const net = chosen ? Number(chosen.TotalExcludingVatDecimal) : NaN;
         return { net: isNaN(net) ? null : net, orderNumber: (chosen && chosen.OrderNumber) || (exact && exact.OrderNumber) || '' };
@@ -951,6 +1016,7 @@
                         log(`[${i + 1}] ${job.jobNumber} → ${job.customerName || '(no customer)'} @ "${job.siteName}" | ${job.reference}`, '#0af');
                         await sleep(DELAY);
                         if (!job.invoiceId) {
+                            if (s.replaceDrafts) await clearExistingDrafts(job);
                             job.invoiceId = await createInvoice(job.jobId);
                             log(`    created invoice #${job.invoiceId}`, '#8fd');
                             await sleep(DELAY);
@@ -1293,7 +1359,8 @@
             if (m.indexOf('skipped') === 0) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — Monday NOT updated: ${m}`);
             else if (m === 'error') flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — Monday error: ${j.mondayError || 'unknown'}`);
             if (j.nominalError) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — invoice ${j.invoiceNumber || '#' + j.invoiceId} lines NOT all on 202 - Projects Income: ${j.nominalError}`);
-            if ((j.strayDrafts || []).length) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — DELETE MANUALLY: empty £0 draft invoice(s) #${j.strayDrafts.join(', #')}`);
+            if ((j.strayDrafts || []).length) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — DELETE MANUALLY: leftover draft invoice(s) #${j.strayDrafts.join(', #')}`);
+            if ((j.replacedDrafts || []).length) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — FYI, existing draft(s) deleted and re-created: ${j.replacedDrafts.join('; ')}`);
             if (j.recipientNote) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — no default email on customer "${j.customerName}": only ${AR_RECIPIENT} was filled in`);
             const sr = j.statusRestore || '';
             if (sr === 'error') flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — job status NOT put back (still "Invoiced"): ${j.statusError || 'unknown'}`);
@@ -1339,12 +1406,13 @@
             autoSend: autoSendCheck.checked,
             skipEmail: skipEmailCheck.checked,
             pushMonday: wantMonday,
+            replaceDrafts: replaceDraftsCheck.checked,
             idx: 0,
             jobs: rows.map(r => ({
                 jobNumber: r.jobNumber, jobNumbers: r.jobNumbers || [r.jobNumber], po: r.po, bad: !!r.bad, quote: r.quote || '',
                 jobId: null, siteName: '', siteId: '', reference: '',
                 invoiceId: null, invoiceNumber: '', net: null, orderNumber: '',
-                prepStatus: 'pending', emailStatus: '', sentAt: '', error: '', skipped: null, strayDrafts: null,
+                prepStatus: 'pending', emailStatus: '', sentAt: '', error: '', skipped: null, strayDrafts: null, replacedDrafts: null,
                 statusBefore: '', statusBeforeName: '', statusRestore: '', statusError: '', pmStat: null,
                 customerName: '', customerId: '', recipients: null, recipientNote: '',
                 mondayStatus: '', mondayItemId: '', mondayError: '',
@@ -1397,7 +1465,8 @@
             // shows why the invoiced job isn't the first one in the cell.
             const note = [
                 (j.skipped || []).length ? 'skipped ' + j.skipped.join('; ') : '',
-                (j.strayDrafts || []).length ? 'DELETE empty draft(s) #' + j.strayDrafts.join(', #') : '',
+                (j.strayDrafts || []).length ? 'DELETE draft(s) #' + j.strayDrafts.join(', #') : '',
+                (j.replacedDrafts || []).length ? 'replaced existing draft(s): ' + j.replacedDrafts.join('; ') : '',
                 j.recipientNote ? 'recipients: ' + j.recipientNote : '',
                 j.nominalError ? 'NOMINAL not set to 202: ' + j.nominalError : '',
                 j.error || '',
@@ -1457,9 +1526,11 @@
         autoSendCheck = a.cb;
         const sk = mkCheck('Skip email (create + approve only)', 'Create and approve the invoices but do not open the email composer.');
         skipEmailCheck = sk.cb;
+        const rd = mkCheck('Replace existing drafts', 'If the job already has a draft invoice, DELETE it (and its lines \u2014 irreversible) and create a fresh one. Off: the old draft is left alone and the job will usually invoice as \u00a30.');
+        replaceDraftsCheck = rd.cb; replaceDraftsCheck.checked = true;
         const md = mkCheck('Update Monday', 'After each invoice, set the matching Monday item (board "Minor Projects - WW Active") Finance Stat → "Invoiced" and Price Est. (ex VAT) ← the invoice net total. Matches by PO Number, then Job Ref.');
         mondayCheck = md.cb; mondayCheck.checked = true;
-        opts.appendChild(a.l); opts.appendChild(sk.l); opts.appendChild(md.l);
+        opts.appendChild(a.l); opts.appendChild(sk.l); opts.appendChild(rd.l); opts.appendChild(md.l);
         // Token via a native prompt + Tampermonkey storage — no password field for a
         // password manager to autofill/overwrite.
         const mondayStat = document.createElement('span');
