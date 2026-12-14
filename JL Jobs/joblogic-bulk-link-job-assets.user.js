@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Bulk Link Assets to Jobs
 // @namespace    https://go.joblogic.com/
-// @version      1.01
+// @version      1.02
 // @description  Paste rows of "JL Job Id | JL Asset Id" (e.g. the Job matches tab of an asset-matching Google Sheet) and add each asset to its job, the same way the job's Assets tab does (move across, Save). Site guard, confidence filter, preview first, verifies each save, downloads a log CSV. Remove mode takes the same rows off again. v1.01: also adds the ids in an "Extra assets" column (jobs that name several rooms or cubicles).
 // @match        https://go.joblogic.com/Job*
 // @grant        none
@@ -219,8 +219,8 @@
         return m;
     }
     const siteCache = {};
-    async function siteAssets(siteId, jobId) {
-        if (siteCache[siteId]) return siteCache[siteId];
+    async function siteAssets(siteId, jobId, refresh) {
+        if (siteCache[siteId] && !refresh) return siteCache[siteId];
         const fd = new FormData();
         Object.entries({ jobId, page: 1, pageSize: 50, searchTerm: '', orderBy: 1, loadAllRemain: true }).forEach(([k, v]) => fd.append(k, v));
         const j = await getJson(`/api/Asset/GetSiteAssetsPaging?siteId=${siteId}`, { method: 'POST', body: fd });
@@ -247,7 +247,9 @@
         const existing = onJob(m, it.asset);
         if (mode() === 'add') {
             if (existing) { rec.result = 'already linked'; return rec; }
-            const sa = (await siteAssets(m.SiteId, it.job)).get(String(it.asset));
+            // the site list is cached per page; reload it once if the asset isn't there (e.g. imported after the page was opened)
+            let sa = (await siteAssets(m.SiteId, it.job)).get(String(it.asset));
+            if (!sa) sa = (await siteAssets(m.SiteId, it.job, true)).get(String(it.asset));
             if (!sa) { rec.result = 'error'; rec.error = `asset ${it.asset} is not on the job's site`; return rec; }
             rec.assetName = sa.Description;
             if (!apply) { rec.result = 'would add'; return rec; }

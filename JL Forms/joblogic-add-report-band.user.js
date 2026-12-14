@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Add Report Summary Band
 // @namespace    http://tampermonkey.net/
-// @version      1.1.1
+// @version      1.2.2
 // @description  Appends the Remedials + H&S fields to a custom form's Report Designer summary band, below whatever is already there, then saves. The report layout only exists inside the Stimulsoft designer at runtime — there is no endpoint that hands it over — so this runs ON the designer page, one form at a time. It computes placement from the band's existing contents rather than a fixed offset, because every form's layout differs: a fixed offset lands on top of the signature block. The report is NOT version-locked: a deployed, locked form saves fine (verified 2026-11-20), so this can run as a separate pass after the surveys are deployed and the jobs repointed. Reports come in two shapes: banded ones get the fields appended to the summary band; flat hand-laid-out ones (no bands at all, every page full) get a new SUMMARY FRONT PAGE carrying the logo, date, company, form name, site and the five fields.
 // @match        https://go.joblogic.com/Form/Designer/*
 // @grant        none
@@ -277,11 +277,13 @@
             t.ClientRectangle = rect(x, y, w, h);
             t.Text = { Value: value };
             delete t.TextFormat;            // our values are plain text, not dates
-            // NEVER set Margins on a component. Adding `Margins: "0.07,0,0.07,0"` to pad the
-            // text off the border made Stimulsoft's loader DROP every component carrying it —
-            // silently, 18 components down to 7, with SaveFormDesigner still reporting
-            // {success:true}. The only signal was the preview coming back short. If padding is
-            // ever wanted, move the ClientRectangle instead.
+            // Never set Margins HERE, in the raw JSON. `Margins: "0.07,0,0.07,0"` made
+            // Stimulsoft's loader DROP every component carrying it — silently, 18 components
+            // down to 7, with SaveFormDesigner still reporting {success:true}. Corrected
+            // 2026-11-23: the trap is the raw-JSON form, not margins as such. Setting
+            // c.margins.left/right/top/bottom through the OBJECT MODEL after load round-trips
+            // cleanly (verified: 17 components and a 13-child band survived save+load), which
+            // is how styleSummaryPage below does the padding.
             delete t.Margins;
             t.Type = 'Expression';
             t.CanGrow = true; t.WordWrap = true;
@@ -296,13 +298,17 @@
         if (logo) { const g = clone(logo); g.Name = 'SumLogo'; g.Guid = newGuid();
                     g.ClientRectangle = rect(0, 0, 3.6, 1.4); put(g); }
         if (dateC) {
-            mk(labelT, 'SumDateLbl', 'DATE:', right - 4, 0.2, 1.1, 0.5, { align: 'Center' });
+            mk(labelT, 'SumDateLbl', 'DATE', right - 4, 0.2, 1.1, 0.5, { align: 'Center' });
             const dv = clone(dateC); dv.Name = 'SumDateVal'; dv.Guid = newGuid();
             dv.ClientRectangle = rect(right - 2.9, 0.2, 2.9, 0.5); put(dv);   // keeps its UTC format
         }
         mk(labelT, 'SumCompany', COMPANY_LINE, 1, 1.6, bodyW, 0.4, { align: 'Center' });
-        mk(labelT, 'SumFormName', formName, 1, 2.1, bodyW, 0.4, { align: 'Center' });
-        mk(labelT, 'SumSiteLbl', 'SITE:', 1, 2.7, 1.5, 0.4, { align: 'Left' });
+        // NOT `formName`: that came from document.title, and during the 66-form rollout the
+        // title was transiently 'Operator says…' on at least one form, which is what shipped to
+        // the engineer's PDF. {ReportName} is a Stimulsoft system variable resolved at render
+        // time from the report itself, so it cannot pick up whatever the page happened to say.
+        mk(labelT, 'SumFormName', '{ReportName}', 1, 2.1, bodyW, 0.4, { align: 'Center' });
+        mk(labelT, 'SumSiteLbl', 'SITE', 1, 2.7, 1.5, 0.4, { align: 'Left' });
         if (siteC) { const sv = clone(siteC); sv.Name = 'SumSiteVal'; sv.Guid = newGuid();
                      sv.ClientRectangle = rect(2.6, 2.7, bodyW - 1.6, 0.4); put(sv); }
         else mk(valueT, 'SumSiteVal', '{Site.Name}', 2.6, 2.7, bodyW - 1.6, 0.4, { align: 'Left' });
@@ -331,6 +337,92 @@
             + (dateC ? ', date copied' : ', no date field found')
             + (siteC ? ', site copied' : ', site synthesised'));
         return j;
+    }
+
+    /**
+     * Everything that has to touch the OBJECT MODEL rather than the raw JSON: borders, bold
+     * labels, cell padding, a readable date, and a grid whose cells actually abut.
+     *
+     * Two traps, both of which serialise to an EMPTY string with no error thrown — the only
+     * symptom is SaveFormDesigner answering {success:false, errors:["File is empty"]}:
+     *   1. `new Stimulsoft.Base.Drawing.StiBorder(...)`. Never construct one. Mutate the border
+     *      the component already has: c.border.side / .color / .size.
+     *   2. raw-JSON `Margins` as a comma STRING (see the note in buildSummaryPage). The object
+     *      form is fine, and so is c.margins — but clone() it first, see below.
+     * After any styling pass, check rep.saveToJsonString().length is non-zero BEFORE saving.
+     */
+    function styleSummaryPage(rep) {
+        const S = window.Stimulsoft;
+        const pg = rep.pages.getByIndex(0);
+        const get = (n) => { for (let i = 0; i < pg.components.count; i++) { const c = pg.components.getByIndex(i); if (c.name === n) return c; } return null; };
+        const Sides = S.Base.Drawing.StiBorderSides;
+        const HA = S.Base.Drawing.StiTextHorAlignment, VA = S.Base.Drawing.StiVertAlignment;
+
+        function style(c, { bold = false, size = 11, boxed = true, align = HA.Left } = {}) {
+            if (!c) return;
+            c.border.side = boxed ? Sides.All : Sides.None;
+            c.border.color = S.System.Drawing.Color.black;
+            c.border.size = 1;
+            c.font = new S.System.Drawing.Font('Arial', size, bold);
+            // `vertAlign` is a stray own-property on StiText that nothing reads — the one
+            // that serialises is `vertAlignment`. Every c.vertAlign assignment up to
+            // v1.2.1 was a silent no-op, so these cells have always rendered Top. Setting
+            // Top explicitly keeps exactly that behaviour and makes the code honest.
+            // Note Top is the default, so it serialises to NOTHING: absence is the proof
+            // it took, and a cell reading 'Center' has been set deliberately.
+            c.horAlign = align; c.vertAlignment = VA.Top;
+            c.wordWrap = true; c.canGrow = true;
+            // c.margins is a SHARED default object — on a freshly loaded report every
+            // component points at the SAME StiMargins instance (verified: 45 components,
+            // 1 distinct margins object). Mutating it in place pads the ENTIRE report,
+            // every page, not just the component you are holding. That is how v1.2.0 put
+            // padding on 19 data-page cells of a form whose page 0 was all it touched.
+            // clone() first so the component gets its own instance; the untouched default
+            // stays at zero and serialises as absent.
+            if (c.margins) {
+                c.margins = c.margins.clone();
+                c.margins.left = 0.07; c.margins.right = 0.07; c.margins.top = 0.02; c.margins.bottom = 0.02;
+            }
+        }
+
+        const COL1 = 1.0, COL1W = 3.2, COL2 = 4.2, COL2W = 3.3, ROWH = 0.45;
+
+        const dl = get('SumDateLbl'), dv = get('SumDateVal');
+        if (dl) { dl.text = 'DATE'; dl.left = 4.0; dl.top = 0.3; dl.width = 0.9; dl.height = 0.35; style(dl, { bold: true, size: 10 }); }
+        if (dv) {
+            dv.left = 4.9; dv.top = 0.3; dv.width = 2.6; dv.height = 0.35; style(dv, { size: 10 });
+            // The field is {Visit.EndDateTimeUTCNonFormated} — raw, so it renders as
+            // "23/11/2026 13:14:44" unless a date format is put back on it.
+            const f = new S.Report.Components.TextFormats.StiDateFormatService();
+            f.stringFormat = 'dd MMM yyyy';
+            dv.textFormat = f;
+        }
+
+        const co = get('SumCompany');
+        if (co) { co.left = 1; co.top = 1.5; co.width = 6.5; co.height = 0.4; style(co, { bold: true, size: 14, boxed: false, align: HA.Center }); }
+        const fn = get('SumFormName');
+        if (fn) { fn.left = 1; fn.top = 1.95; fn.width = 6.5; fn.height = 0.45; style(fn, { size: 12, boxed: false, align: HA.Center }); }
+
+        // The site line is the one people look for first, so give it room.
+        const sl = get('SumSiteLbl'), sv = get('SumSiteVal');
+        if (sl) { sl.text = 'SITE'; sl.left = COL1; sl.top = 2.6; sl.width = COL1W; sl.height = 0.6; style(sl, { bold: true, size: 11 }); }
+        if (sv) { sv.left = COL2; sv.top = 2.6; sv.width = COL2W; sv.height = 0.6; style(sv, { size: 12 }); }
+
+        const hd = get('SumHeading');
+        if (hd) { hd.left = COL1; hd.top = 3.45; hd.width = COL1W + COL2W; hd.height = ROWH; style(hd, { bold: true, size: 12 }); }
+
+        // Contiguous rows — a 0.1 gap between a 0.45 cell and the next row's top is what made
+        // the boxes look like they did not line up.
+        let top = 3.9, n = 0;
+        for (let i = 0; i < 16; i++) {
+            const lb = get('SumLbl' + i), vl = get('SumVal' + i);
+            if (!lb || !vl) break;
+            lb.text = String(lb.text || '').replace(/\s*:\s*$/, '');
+            lb.left = COL1; lb.top = top; lb.width = COL1W; lb.height = ROWH; style(lb, { bold: true, size: 11 });
+            vl.left = COL2; vl.top = top; vl.width = COL2W; vl.height = ROWH; style(vl, { size: 11 });
+            top += ROWH; n++;
+        }
+        return n;
     }
 
     /** Rebuild the designer view from the model — it does NOT redraw on its own. */
@@ -458,6 +550,9 @@
                 const S = window.Stimulsoft;
                 fresh = new S.Report.StiReport();
                 fresh.load(JSON.stringify(json));
+                const styled = styleSummaryPage(fresh);
+                log('  styled the front page: ' + styled + ' question row(s), boxed and padded', '#9fb6c4');
+                if (!fresh.saveToJsonString().length) throw new Error('styling broke serialisation — NOT saving (see styleSummaryPage)');
                 getDesigner().report = fresh;
                 log('Report now has ' + fresh.pages.count + ' page(s); page 1 is "'
                     + fresh.pages.getByIndex(0).name + '".', '#0fa');

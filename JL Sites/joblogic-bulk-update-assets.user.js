@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Bulk Update Assets
 // @namespace    https://go.joblogic.com/
-// @version      1.03
+// @version      1.04
 // @description  Paste rows of "JL Asset Id | Proposed description | Proposed location" (e.g. copied from a Google Sheet) and update each asset's Description / Location through Joblogic's own asset edit screen. Site guard, preview first, verifies each save, downloads a before/after CSV you can paste back in to undo. v1.01: collapses to a launcher button in the shared dock (drag to reorder).
 // @match        https://go.joblogic.com/Asset*
 // @match        https://go.joblogic.com/Site/Detail*
@@ -13,8 +13,8 @@
 
 /*
  * How it works: for each asset the script reads the edit model Joblogic embeds in /Asset/Detail/<id>,
- * changes only Description / Location / Number, and posts the same form the asset edit screen posts
- * (POST /api/Asset/SaveAsset). Every other field (QR code, notes, class, dates...) is sent back as it
+ * changes only Description / Location / Number / QR code, and posts the same form the asset edit screen posts
+ * (POST /api/Asset/SaveAsset). Every other field (notes, class, dates...) is sent back as it
  * was. Tags are saved separately by Joblogic and are not touched. Hire assets are refused. It then
  * re-reads the asset to confirm the change stuck.
  */
@@ -123,6 +123,7 @@
     const DESC_H = ['proposed description', 'new description', 'description'];
     const LOC_H = ['proposed location', 'new location', 'location'];
     const NUM_H = ['proposed number', 'new number'];
+    const QR_H = ['proposed qr code', 'new qr code', 'proposed qr'];
 
     // ------------------------------------------------------------------ UI
     const css = `
@@ -139,7 +140,7 @@
     box.innerHTML = `
       <h3>Bulk update assets <span class="muted" style="font-weight:normal;font-size:12px">v${SCRIPT_VERSION}</span></h3>
       <div class="muted">Paste rows with a header line. Needed columns: <b>JL Asset Id</b> and <b>Proposed description</b>.
-      Optional: <b>Proposed location</b>, <b>Proposed number</b>. Copying straight from the "Asset renames" tab works.
+      Optional: <b>Proposed location</b>, <b>Proposed number</b>, <b>Proposed QR code</b> (QR codes must be unique across all sites). Copying straight from the "Asset renames" tab works.
       Rows whose description is blank or starts with "[" are skipped.</div>
       <textarea id="jlba-in" placeholder="JL Asset Id\tProposed description\tProposed location"></textarea>
       <div class="row">Only allow assets on site ID: <input id="jlba-site" size="10" placeholder="e.g. 16957546">
@@ -163,7 +164,7 @@
         const split = l => delim === '\t' ? l.split('\t') : l.match(/("([^"]|"")*"|[^,]*)(,|$)/g).map(c => c.replace(/,$/, '').replace(/^"|"$/g, '').replace(/""/g, '"'));
         const head = split(lines[0]).map(h => h.trim().toLowerCase());
         const find = names => { for (const n of names) { const i = head.indexOf(n); if (i >= 0) return i; } return -1; };
-        const ic = find(ID_H), dc = find(DESC_H), lc = find(LOC_H), nc = find(NUM_H);
+        const ic = find(ID_H), dc = find(DESC_H), lc = find(LOC_H), nc = find(NUM_H), qc = find(QR_H);
         if (ic < 0 || dc < 0) throw new Error('Header row needs "JL Asset Id" and "Proposed description" columns.');
         const items = new Map(); let skipped = 0;
         for (const l of lines.slice(1)) {
@@ -174,6 +175,7 @@
             const want = { Description: desc };
             if (lc >= 0 && c[lc]) want.Location = c[lc];
             if (nc >= 0 && c[nc]) want.Number = c[nc];
+            if (qc >= 0 && c[qc]) want.QRCode = c[qc];
             items.set(id, want);
         }
         return { items: [...items.entries()].map(([id, want]) => ({ id, want })), skipped };
@@ -216,7 +218,7 @@
         if (t) m.__token = t[1];   // fresh token, paired with the current session cookie
         return m;
     }
-    const view = m => ({ Description: m.Description || '', Location: m.Location || '', Number: m.Number || '',
+    const view = m => ({ Description: m.Description || '', Location: m.Location || '', Number: m.Number || '', QRCode: m.QRCode || '',
                          site: String(m.SiteId || ''), siteName: m.SiteName || (m.Site && m.Site.Name) || '' });
     const fmt = v => v == null ? '' : (Array.isArray(v) ? v.join(',') : String(v));
 
@@ -280,10 +282,11 @@
     function render() {
         const rows = log.map(r => `<tr><td>${esc(r.id)}</td><td>${esc(r.before && r.before.Description)}</td><td>${esc(r.want.Description)}</td>
             <td>${esc(r.before && r.before.Location)}${r.want.Location && r.before && r.want.Location !== r.before.Location ? ' &rarr; ' + esc(r.want.Location) : ''}</td>
+            <td>${['Number', 'QRCode'].filter(k => r.want[k] && r.before && r.want[k] !== r.before[k]).map(k => `${k === 'QRCode' ? 'QR' : 'No.'}: ${esc(r.before[k])} &rarr; ${esc(r.want[k])}`).join('<br>')}</td>
             <td class="${/updated|already|would/.test(r.result) ? 'ok' : 'err'}">${esc(r.result)}${r.error ? ': ' + esc(r.error) : ''}</td></tr>`).join('');
         const counts = log.reduce((m, r) => (m[r.result] = (m[r.result] || 0) + 1, m), {});
         $('jlba-out').innerHTML = `<div class="muted">${Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(' &nbsp; ')}</div>
-          <table><tr><th>Id</th><th>Current description</th><th>New description</th><th>Location</th><th>Result</th></tr>${rows}</table>`;
+          <table><tr><th>Id</th><th>Current description</th><th>New description</th><th>Location</th><th>Number / QR</th><th>Result</th></tr>${rows}</table>`;
     }
     async function run(apply) {
         const siteGuard = $('jlba-site').value.trim();
@@ -309,7 +312,7 @@
     };
     $('jlba-run').onclick = () => {
         const n = log.filter(r => r.result === 'would update').length;
-        if (!confirm(`Update ${n} assets in Joblogic? Only Description / Location / Number change. A log with the old values can be downloaded afterwards.`)) return;
+        if (!confirm(`Update ${n} assets in Joblogic? Only Description / Location / Number / QR code change. A log with the old values can be downloaded afterwards.`)) return;
         items = items.filter(it => log.some(r => r.id === it.id && r.result === 'would update'));
         run(true);
     };
@@ -317,8 +320,8 @@
     $('jlba-csv').onclick = () => {
         const q = v => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
         // the "Undo" columns are laid out so the file can be pasted straight back in to reverse the run
-        const lines = [['JL Asset Id', 'Proposed description', 'Proposed location', 'Proposed number', 'New description', 'New location', 'Result', 'Error'].map(q).join(',')];
-        for (const r of log) lines.push([r.id, r.before && r.before.Description, r.before && r.before.Location, r.before && r.before.Number,
+        const lines = [['JL Asset Id', 'Proposed description', 'Proposed location', 'Proposed number', 'Proposed QR code', 'New description', 'New location', 'Result', 'Error'].map(q).join(',')];
+        for (const r of log) lines.push([r.id, r.before && r.before.Description, r.before && r.before.Location, r.before && r.before.Number, r.before && r.before.QRCode,
             r.want.Description, r.want.Location, r.result, r.error].map(q).join(','));
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Project Invoicer (bulk create → approve → email)
 // @namespace    http://tampermonkey.net/
-// @version      1.32
+// @version      1.33
 // @description  Paste a list of Jobs + PO numbers (a job cell may hold several comma-separated job numbers — each is tried in order until one has something to invoice, and the empty £0 draft Joblogic leaves behind for an already-invoiced job is deleted automatically). Works through them ONE AT A TIME (create invoice → set Customer Order Number to "PROJ | PO-XXXX - SITEID | WW Paid|Member Paid", SITEID auto-derived from the job's site and the payer read from the Monday item's Client column (YES = WW Paid) → set every line on a Project-type job to nominal "202 - Projects Income" → approve → email → then updates the matching Monday item (Finance Stat → "Invoiced", Price Est. ← invoice net) → next), so Stop always leaves you at a known job and Start resumes from there. Default DRY-RUN: composes each email and stops for you to review + Send; tick "Auto-send" to send unattended. Logos: a 3rd column with the UP quote number makes it a member-logo row — payer and the Monday update use every item with that UP Ref Number on the "Members' logos Wework" board (Financial Status → Invoiced, PO Number, moved to the Invoiced group). Outputs a TSV you can paste straight into Google Sheets. Collapses to a launcher in the shared dock.
 // @match        https://go.joblogic.com/Invoice
 // @match        https://go.joblogic.com/Invoice?*
@@ -114,11 +114,15 @@
     const SCRIPT_COLOR = '#7A4FBF';
     const SCRIPT_DESC = 'Bulk-invoice Jobs to the customer. Paste "JobNumber <tab> PO" rows; the script creates each invoice, sets the Customer Order Number to "PROJ | PO-XXXX - SITEID", re-codes Project-job lines to 202 - Projects Income, approves it, then opens the email composer with the standard recipients. Dry-run by default (stops at each email for you to Send). Copy the results into Google Sheets when done.';
 
-    // Fixed recipients for every invoice email.
-    const RECIPIENTS = [
-        'europepayments@wework.com',
-        'accounts.receivable@up-fm.com',
-    ];
+    // Recipients. UP accounts receivable is copied on every invoice, whoever the customer is.
+    // WeWork invoices go to their central payments inbox; every other customer gets the
+    // default email address on their Joblogic customer record (looked up per run).
+    const AR_RECIPIENT = 'accounts.receivable@up-fm.com';
+    const WEWORK_RECIPIENT = 'europepayments@wework.com';
+    // A job is WeWork when its Joblogic CUSTOMER name says so — covers "WeWork Ltd" and the
+    // per-building records like "Aviation House - WeWork". Decided off the customer, not the
+    // Monday board, so the recipient is never wrong because a board lookup missed.
+    const isWeWork = (customerName) => /wework/i.test(String(customerName || ''));
 
     const STATE_KEY = 'jl-project-invoicer-state';
     const LOG_KEY = 'jl-project-invoicer-log';   // persists the log across page navigations (email step reloads the page)
@@ -127,14 +131,14 @@
     const DELAY = 500;               // politeness delay between API calls (ms)
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-    // --- Monday write-back (board "Minor Projects - WW Active") ---
+    // --- Monday write-back (board "Projects - Main Board" — all customers, not just WeWork) ---
     const MONDAY_BOARD = 5084790211;         // LIVE board (test copy = 5108034019)
     const MB_FINANCE = 'color_mkvy3avs';    // Finance Stat. → "Invoiced"
     const MB_PRICE   = 'numbers_mkmk43k6';  // Price Est. (ex. VAT)
     const MB_PO      = 'text_mky86hyy';      // PO Number (primary match key)
     const MB_JOBREF  = 'text_mkyrcb16';      // Job Ref. (fallback match key)
     const MB_PMSTAT  = 'status';             // PM Stat. — "Complete" means leave the job as Invoiced
-    const MB_CLIENT  = 'color_mky7yjmx';     // Client — WeWork / YES (old label, = WeWork) / Member → payer on the Reference
+    const MB_CLIENT  = 'color_mky7yjmx';     // Client — WeWork / YES (old label, = WeWork) / Member → payer suffix, WeWork jobs only
     const MONDAY_TOKEN_KEY = 'jl-monday-token';   // Tampermonkey GM storage, set via a prompt (no DOM field → password managers can't clobber it)
     function mondayToken() { try { return GM_getValue(MONDAY_TOKEN_KEY, '') || ''; } catch (e) { return ''; } }
 
@@ -185,13 +189,62 @@
     function siteIdFrom(siteName) {
         return String(siteName || '').replace(/\s+/g, '').slice(0, 6).toUpperCase();
     }
+    // CUSTOMER CODE: same shape as SITEID but off the customer name, and with punctuation
+    // dropped so the reference stays clean. "Neko Health UK Limited"->NEKOHE, "Nat's House"->NATSHO.
+    function customerCodeFrom(customerName) {
+        return String(customerName || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase();
+    }
+
+    // Customer's default email address, from the Joblogic customer record.
+    // /api/Customer/SearchJsonData searches by name; we confirm on CustomerId so a
+    // name that matches several records can't send the invoice to the wrong one.
+    // Cached per customer id for the run — the same customer repeats across rows.
+    const customerEmailCache = {};
+    async function customerEmail(customerName, customerId) {
+        const key = String(customerId || customerName || '');
+        if (!key) return '';
+        if (customerEmailCache[key] !== undefined) return customerEmailCache[key];
+        let email = '';
+        try {
+            const r = await fetch('/api/Customer/SearchJsonData', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', '__RequestVerificationToken': getToken() },
+                body: JSON.stringify({ SearchTerm: customerName, PageSize: 25, PageIndex: 1 }),
+            });
+            if (r.ok) {
+                const list = (((await r.json()).AdditionalData || {}).Customers) || [];
+                const hit = (customerId && list.find(c => String(c.Id) === String(customerId)))
+                    || list.find(c => String(c.Name || '').toLowerCase() === String(customerName || '').toLowerCase());
+                email = String((hit || {}).EmailAddress || '').trim();
+            }
+        } catch (e) {}
+        customerEmailCache[key] = email;
+        return email;
+    }
+
+    // Who this invoice emails. AR is always copied. Never throws — a missing customer
+    // email returns just AR plus a reason, so the caller can flag it instead of guessing.
+    async function recipientsFor(job) {
+        if (isWeWork(job.customerName)) return { list: [WEWORK_RECIPIENT, AR_RECIPIENT], why: 'WeWork' };
+        const email = await customerEmail(job.customerName, job.customerId);
+        if (!email) return { list: [AR_RECIPIENT], why: 'no email on customer record', missing: true };
+        return { list: [email, AR_RECIPIENT], why: job.customerName };
+    }
+
     // Normalise PO so the reference is always "PO-<number>" regardless of how it was pasted.
     function formatPO(raw) {
         const cleaned = String(raw || '').trim().replace(/^PO[-\s:]*/i, '');
         return 'PO-' + cleaned;
     }
-    function buildReference(po, siteId, payer) {
-        return `PROJ | ${formatPO(po)} - ${siteId}` + (payer ? ` | ${payer}` : '');
+    // WeWork: "PROJ | PO-01054251 - 8DEVON | WW Paid" — the SITE code, because WeWork is one
+    // customer across many buildings and their payments team keys on the building; plus the
+    // payer suffix from the Monday Client column.
+    // Everyone else: "PROJ | PO-01054251 - NEKOHE" — the CUSTOMER code, no payer suffix
+    // (WW Paid / Member Paid is a WeWork concept and means nothing to another customer).
+    function buildReference(po, siteId, payer, job) {
+        const ww = isWeWork(job && job.customerName);
+        const code = ww ? siteId : (customerCodeFrom(job && job.customerName) || siteId);
+        return `PROJ | ${formatPO(po)} - ${code}` + (ww && payer ? ` | ${payer}` : '');
     }
 
     async function fetchText(url) {
@@ -217,6 +270,7 @@
         const exact = jobs.find(x => String(x.JobNumber).toLowerCase() === jobNumber.toLowerCase());
         const job = exact || jobs[0];
         return { jobId: job.Id, jobNumber: job.JobNumber, siteName: job.SiteName || '', jobType: job.TypeDescription || '',
+                 customerName: job.CustomerName || '', customerId: job.CustomerId || '',
                  status: job.StatusDescription || job.JobStatusDescription || '' };
     }
 
@@ -874,6 +928,8 @@
                             job.siteName = info.siteName;
                             job.jobType = info.jobType;
                             job.jlStatus = info.status;
+                            job.customerName = info.customerName;
+                            job.customerId = info.customerId;
                         }
                         // Logo rows: a job already "Invoiced" in JL has nothing to bill — skip
                         // straight to the Monday move instead of creating + deleting an empty draft.
@@ -881,9 +937,10 @@
                             throw new Error('no lines to invoice (job already Invoiced in JL)');
                         }
                         job.siteId = siteIdFrom(job.siteName);
-                        await resolvePayer(job);
-                        job.reference = buildReference(job.po, job.siteId, job.payer);
-                        log(`[${i + 1}] ${job.jobNumber} → site "${job.siteName}" (${job.siteId}) | ${job.reference}`, '#0af');
+                        // The payer suffix is a WeWork concept — don't go to Monday for it otherwise.
+                        if (isWeWork(job.customerName)) await resolvePayer(job); else job.payer = '';
+                        job.reference = buildReference(job.po, job.siteId, job.payer, job);
+                        log(`[${i + 1}] ${job.jobNumber} → ${job.customerName || '(no customer)'} @ "${job.siteName}" | ${job.reference}`, '#0af');
                         await sleep(DELAY);
                         if (!job.invoiceId) {
                             job.invoiceId = await createInvoice(job.jobId);
@@ -964,7 +1021,7 @@
                 // which is the primary one on the sheet.
                 if (String(job.jobNumber).toLowerCase() !== String(cands[0]).toLowerCase()) {
                     log(`    ⓘ nothing to invoice on any of ${cands.join(', ')} — reporting against ${cands[0]}`, '#fd0');
-                    try { const first = await resolveJob(cands[0]); job.jobId = first.jobId; job.jobNumber = first.jobNumber; job.siteName = first.siteName; job.siteId = siteIdFrom(job.siteName); job.reference = buildReference(job.po, job.siteId, job.payer); } catch (x) {}
+                    try { const first = await resolveJob(cands[0]); job.jobId = first.jobId; job.jobNumber = first.jobNumber; job.siteName = first.siteName; job.customerName = first.customerName; job.customerId = first.customerId; job.siteId = siteIdFrom(job.siteName); job.reference = buildReference(job.po, job.siteId, job.payer, job); } catch (x) {}
                 }
                 job.prepStatus = 'already-invoiced';
                 job.emailStatus = 'skipped';
@@ -1101,8 +1158,16 @@
         try {
             log(`Email ${i + 1}: ${job.jobNumber} (invoice ${job.invoiceNumber || '#' + job.invoiceId})`, '#0af');
             await openEmailModal(job.invoiceId);
-            const tokens = await setRecipients(RECIPIENTS);
-            const missing = RECIPIENTS.filter(r => !tokens.some(t => t.toLowerCase() === r.toLowerCase()));
+            const rcp = await recipientsFor(job);
+            if (rcp.missing) {
+                job.recipientNote = 'no email on customer record';
+                log(`    ⚠ no default email on customer "${job.customerName}" — only ${AR_RECIPIENT} filled in, ADD THE CUSTOMER BEFORE SENDING`, '#f80');
+            } else {
+                log(`    recipients (${rcp.why}): ${rcp.list.join(', ')}`, '#8fd');
+            }
+            { const cur = loadState(); if (cur) { cur.jobs[i].recipients = rcp.list; cur.jobs[i].recipientNote = job.recipientNote || ''; saveState(cur); } }
+            const tokens = await setRecipients(rcp.list);
+            const missing = rcp.list.filter(r => !tokens.some(t => t.toLowerCase() === r.toLowerCase()));
             if (missing.length) log(`    ⚠ recipients not auto-added: ${missing.join(', ')} — add them before sending`, '#fd0');
             else log(`    recipients set: ${tokens.length}`, '#8fd');
 
@@ -1221,6 +1286,7 @@
             else if (m === 'error') flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — Monday error: ${j.mondayError || 'unknown'}`);
             if (j.nominalError) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — invoice ${j.invoiceNumber || '#' + j.invoiceId} lines NOT all on 202 - Projects Income: ${j.nominalError}`);
             if ((j.strayDrafts || []).length) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — DELETE MANUALLY: empty £0 draft invoice(s) #${j.strayDrafts.join(', #')}`);
+            if (j.recipientNote) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — no default email on customer "${j.customerName}": only ${AR_RECIPIENT} was filled in`);
             const sr = j.statusRestore || '';
             if (sr === 'error') flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — job status NOT put back (still "Invoiced"): ${j.statusError || 'unknown'}`);
             else if (sr.indexOf('skipped') === 0) flags.push(`• ${j.jobNumber} (${formatPO(j.po)}) — job status left as "Invoiced": ${sr}`);
@@ -1272,6 +1338,7 @@
                 invoiceId: null, invoiceNumber: '', net: null, orderNumber: '',
                 prepStatus: 'pending', emailStatus: '', sentAt: '', error: '', skipped: null, strayDrafts: null,
                 statusBefore: '', statusBeforeName: '', statusRestore: '', statusError: '', pmStat: null,
+                customerName: '', customerId: '', recipients: null, recipientNote: '',
                 mondayStatus: '', mondayItemId: '', mondayError: '',
             })),
         };
@@ -1323,6 +1390,7 @@
             const note = [
                 (j.skipped || []).length ? 'skipped ' + j.skipped.join('; ') : '',
                 (j.strayDrafts || []).length ? 'DELETE empty draft(s) #' + j.strayDrafts.join(', #') : '',
+                j.recipientNote ? 'recipients: ' + j.recipientNote : '',
                 j.nominalError ? 'NOMINAL not set to 202: ' + j.nominalError : '',
                 j.error || '',
             ].filter(Boolean).join(' | ');
@@ -1417,8 +1485,11 @@
         refillBtn = mkBtn('Re-fill emails', '#0b6e99'); refillBtn.style.display = 'none';
         refillBtn.title = 'Re-add the standard recipients if a template change cleared them.';
         refillBtn.addEventListener('click', async () => {
-            const t = await setRecipients(RECIPIENTS);
-            const miss = RECIPIENTS.filter(r => !t.some(x => x.toLowerCase() === r.toLowerCase()));
+            const cur = loadState();
+            const curJob = (cur && cur.jobs[cur.idx]) || {};
+            const list = (curJob.recipients && curJob.recipients.length) ? curJob.recipients : (await recipientsFor(curJob)).list;
+            const t = await setRecipients(list);
+            const miss = list.filter(r => !t.some(x => x.toLowerCase() === r.toLowerCase()));
             log(miss.length ? `Re-fill: still missing ${miss.join(', ')}` : `Re-filled ${t.length} recipients.`, miss.length ? '#fd0' : '#8fd');
         });
         resetBtn = mkBtn('Reset', '#555'); resetBtn.addEventListener('click', resetRun);

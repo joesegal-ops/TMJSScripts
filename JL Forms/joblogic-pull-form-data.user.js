@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JobLogic Forms Logbook — Pull Form Data
 // @namespace    com.joesegal.joblogic
-// @version      1.0.0
+// @version      1.1.0
 // @description  Pulls the raw answers behind every Forms Logbook "Edit Data" page (POST /api/DynamicForm/GetReportSummary) and downloads them as JSONL for the BigQuery loader (load_form_data.py). Enumerates forms via /api/Logbook/Search, paces itself under the Azure WAF limit, writes part files as it goes and resumes where it left off.
 // @match        https://go.joblogic.com/Logbook*
 // @run-at       document-idle
@@ -163,6 +163,82 @@
     // =======================================================================
     // The logbook list. PageSize caps at 50 server-side whatever you ask for, so 5k forms = ~102 pages.
     // Dates are dd/mm/yyyy; blank means "no bound". ShowPrivate mirrors the page's own toggle.
+    // The 66 PPM form templates that gained "Remedials Required?" and "Is this a Health and
+    // Safety Risk?" on 2026-11-20, as their DEPLOYED form type. The logbook's FormType records
+    // the version the ENGINEER actually filled in, not the one currently deployed — verified
+    // 2026-11-23, when every one of 686 Flushing submissions still read D64430 against a
+    // deployed D64430-V6. So matching on these exact strings selects only the submissions that
+    // can carry the new answers, and nothing else is worth spending a GetReportSummary call on.
+    // Regenerate from repoint_lists/jl-new-deployed-guids-2026-11-20.json if versions move again.
+    const NEW_FIELD_FORM_TYPES = new Set([
+        "D58848-V5",
+        "D59687-V6",
+        "D59852-V6",
+        "D59974-V7",
+        "D63603-V5",
+        "D63889-V3",
+        "D63893-V3",
+        "D63903-V3",
+        "D63956-V3",
+        "D63960-V3",
+        "D63961-V3",
+        "D64012-V3",
+        "D64021-V3",
+        "D64058-V3",
+        "D64059-V3",
+        "D64060-V3",
+        "D64071-V3",
+        "D64074-V3",
+        "D64075-V3",
+        "D64076-V3",
+        "D64079-V3",
+        "D64080-V3",
+        "D64083-V3",
+        "D64352-V3",
+        "D64394-V3",
+        "D64402-V3",
+        "D64413-V3",
+        "D64414-V3",
+        "D64416-V3",
+        "D64417-V3",
+        "D64420-V3",
+        "D64422-V3",
+        "D64423-V3",
+        "D64430-V6",
+        "D64624-V3",
+        "D64627-V3",
+        "D64630-V3",
+        "D64631-V4",
+        "D64632-V3",
+        "D64634-V3",
+        "D64651-V3",
+        "D64657-V3",
+        "D64658-V3",
+        "D64661-V3",
+        "D64662-V3",
+        "D64664-V3",
+        "D64923-V3",
+        "D64926-V3",
+        "D65080-V3",
+        "D65149-V3",
+        "D65159-V3",
+        "D65276-V3",
+        "D65278-V3",
+        "D65282-V3",
+        "D65285-V4",
+        "D65290-V4",
+        "D65469-V3",
+        "D65558-V2",
+        "D65885-V3",
+        "D65894-V3",
+        "D65971-V3",
+        "D67728-V6",
+        "D67957-V3",
+        "D67970-V6",
+        "D68631-V2",
+        "D81473-V5"
+    ]);
+
     const LOGBOOK_PAGE_SIZE = 50;
 
     async function searchLogbook(pageIndex, { startDate, endDate, showPrivate, searchTerm }) {
@@ -310,7 +386,13 @@
         allBtn.textContent = 'Everything (no date limit)';
         allBtn.style.cssText = 'background:#0a0a1a;color:#9fb6c4;border:1px solid #333;border-radius:4px;padding:5px 8px;cursor:pointer;font-size:11px;';
         allBtn.addEventListener('click', () => { startInput.value = ''; endInput.value = ''; });
-        optWrap.append(privLabel, allBtn);
+        const newOnlyLabel = document.createElement('label');
+        newOnlyLabel.style.cssText = 'display:flex;align-items:center;gap:5px;cursor:pointer;';
+        newOnlyLabel.title = 'Only forms whose FormType matches one of the 66 templates that carry the Remedials / H&S questions. Everything else cannot hold those answers, so pulling it is wasted time.';
+        const newOnlyCb = document.createElement('input');
+        newOnlyCb.type = 'checkbox'; newOnlyCb.checked = true;
+        newOnlyLabel.append(newOnlyCb, document.createTextNode('Remedials/H&S forms only'));
+        optWrap.append(privLabel, newOnlyLabel, allBtn);
         panel.append(optWrap);
 
         const btnWrap = document.createElement('div');
@@ -385,7 +467,8 @@
                         stamp: new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
                         filters: {
                             startDate: ukDate(startInput.value), endDate: ukDate(endInput.value),
-                            showPrivate: privCb.checked, searchTerm: ''
+                            showPrivate: privCb.checked, searchTerm: '',
+                            newFieldsOnly: newOnlyCb.checked
                         },
                         done: [], part: 1, errors: 0
                     };
@@ -401,8 +484,19 @@
                 const legacy = rows.filter(r => !r.IsDynamicForm).length;
                 if (legacy) say('Skipping ' + legacy + ' non-dynamic (legacy) form' + (legacy === 1 ? '' : 's') + ' — they hold no form data.', '#9fb6c4');
 
+                // Forms on a template version that predates the 2026-11-20 edit cannot hold the
+                // Remedials / H&S answers, so by default they never reach GetReportSummary.
+                let considered = rows.filter(r => r.IsDynamicForm);
+                if (f.newFieldsOnly) {
+                    const before = considered.length;
+                    considered = considered.filter(r => NEW_FIELD_FORM_TYPES.has(r.FormType));
+                    const dropped = before - considered.length;
+                    if (dropped) say('Skipping ' + dropped + ' form' + (dropped === 1 ? '' : 's') + ' on a pre-edit template version — they cannot carry the new fields.', '#9fb6c4');
+                    if (!considered.length) say('Nothing in this range is on one of the 66 edited templates yet.', '#e8b339');
+                }
+
                 const doneSet = new Set(state.done);
-                const queue = rows.filter(r => r.IsDynamicForm && !doneSet.has(r.Id));
+                const queue = considered.filter(r => !doneSet.has(r.Id));
                 if (doneSet.size) say(doneSet.size + ' form' + (doneSet.size === 1 ? '' : 's') + ' already saved — pulling the remaining ' + queue.length + '.');
                 else say('Pulling ' + queue.length + ' forms…');
                 if (!queue.length) {
