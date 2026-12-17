@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - PPM Consolidate Contracts (move open visits to the CPO contract)
 // @namespace    http://tampermonkey.net/
-// @version      1.1.1
+// @version      1.2.0
 // @description  Paste pairs of PPM contracts: the one WITH the CPO, and the one WITH the visits. Open, unstarted visits are recreated on the CPO contract (assets, tasks, assignee, tags, notes, attachments, references), each copy is verified field by field, and a dated consolidation note pointing to the old contract is added to the CPO contract's description. Completed or started visits stay where they are. Originals are only deleted in a separate, confirmed step, after their copy has been re-verified; the old contract is then suspended. Collapses into the shared JL dock.
 // @match        https://go.joblogic.com/PPMContract
 // @match        https://go.joblogic.com/PPMContract?*
@@ -100,7 +100,7 @@
     }
     // ===== end shared dock =====
 
-    const VERSION = '1.1.1';
+    const VERSION = '1.2.0';
     const SCRIPT_ID = 'ppm-consolidate';
     const SCRIPT_LABEL = '🔀 PPM Consolidate';
     const SCRIPT_COLOR = '#7a4b1f';
@@ -111,6 +111,7 @@
     const TEST_SITE = 'Test site';
     const LEDGER_KEY = 'jl-ppm-consolidate-ledger-v1'; // { sourceJobId: { newJobId, newNumber, number, target, state } }
     const DEFAULT_NOTE = 'On {date}, the PPM was consolidated with the CPO and therefore all historic data can be found on {source}';
+    const DEFAULT_CUTOFF = '2026-12-01'; // visits scheduled before this date stay on the old contract
     const READ_GAP = 250, WRITE_GAP = 1400; // stay under the Azure WAF rate limit
     const ZERO_GUID = '00000000-0000-0000-0000-000000000000';
 
@@ -119,8 +120,8 @@
     const COPYABLE = ['Note(s)', 'Attachment(s)', 'Status Audit(s)', 'PPM Contract Visit(s)', 'Job Asset(s)', 'Task(s)', 'Job Task Subtask(s)',
         'Visit(s)', 'SubContractor Job Allocation', 'Contact(s)']; // these three only under conditions — see holdReasons
 
-    let panel, logArea, tsvInput, noteInput, testOnly, previewBtn, copyBtn, deleteBtn, stopBtn, progressText;
-    let running = false, plan = null;
+    let panel, logArea, tsvInput, noteInput, cutoffInput, testOnly, previewBtn, copyBtn, deleteBtn, stopBtn, progressText;
+    let running = false, plan = null, cutoff = DEFAULT_CUTOFF;
 
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const norm = s => String(s == null ? '' : s).replace(/\r\n/g, '\n').trim();
@@ -317,8 +318,13 @@
         if (v.CompletionDate) return 'completed ' + v.CompletionDate;
         if (/complete|cancel/i.test(v.JobStatusDescription || '')) return (v.JobStatusDescription || '').toLowerCase();
         if (v.JobStatusId !== 'N' && v.JobStatusId !== 'R') return 'already started (' + (v.JobStatusDescription || v.JobStatusId) + ')';
+        const start = toDate(v.StartDate);
+        if (!start) return 'has no readable scheduled date';
+        if (start < cutoffDate()) return 'scheduled ' + v.StartDate.slice(0, 10) + ', before the ' + cutoffText() + ' cut-off';
         return '';
     }
+    const cutoffDate = () => { const [y, m, d] = cutoff.split('-').map(Number); return new Date(y, m - 1, d); };
+    const cutoffText = () => cutoff.split('-').reverse().join('/');
     // Full test: what stops this open visit being copied without losing something? [] = safe to copy.
     function holdReasons(s) {
         const r = [], c = s.contents.counts, d = s.job.Detail, v = s.v;
@@ -707,7 +713,11 @@
             if (!running) throw new Error('stopped');
             const stay = stayReason(v);
             const led = ledger[v.JobId];
-            if (stay) { out.stay.push({ v, why: stay, led }); continue; }
+            if (stay) {
+                out.stay.push({ v, why: stay, led });
+                if (led && !isClosed(v)) out.warn.push(v.JobNumber + ' stays, but an earlier run already copied it' + (led.newNumber ? ' to ' + led.newNumber : '') + ', so it may now be on both contracts');
+                continue;
+            }
             setProgress('Reading ' + v.JobNumber + '…');
             const s = await loadVisit(v), holds = holdReasons(s);
             if (holds.length) { out.hold.push({ v, why: holds.join('; ') }); continue; }
@@ -741,8 +751,9 @@
     async function preview() {
         const { pairs, bad } = parsePairs(tsvInput.value);
         if (!pairs.length || bad.length) { alert(bad.length ? bad.join('\n') : 'Paste at least one row: CPO contract, then visits contract.'); return; }
+        if (!cutoff) { alert('Set the cut-off date first.'); return; }
         plan = null; autoCache.clear();
-        await job('PREVIEW — nothing is changed', async () => {
+        await job('PREVIEW — nothing is changed — moving visits scheduled on or after ' + cutoffText(), async () => {
             const plans = [];
             for (const p of pairs) {
                 if (!running) break;
@@ -772,7 +783,7 @@
         pl.copy.forEach(({ v, s }) => log('   → copy   ' + v.JobNumber + '  ' + v.StartDate.slice(0, 10) + '  ' + who(v) + '  · ' + s.assets.length + ' assets, ' + (v.Tasks || []).length + ' tasks, ' + s.notes.length + ' notes, ' + tagIds(s.job.Detail).length + ' tags', '#9f9'));
         pl.done.forEach(({ v, led, diff }) => log('   ' + (diff.length ? '✗ copied but NOT matching  ' : '✓ already copied  ') + v.JobNumber + ' → ' + led.newNumber + (diff.length ? '\n       ' + diff.join('\n       ') : '  (original can be deleted)'), diff.length ? '#f55' : '#0fa'));
         pl.hold.forEach(({ v, why }) => log('   ✋ held   ' + v.JobNumber + '  ' + v.StartDate.slice(0, 10) + '  — ' + why, '#fb0'));
-        pl.stay.forEach(({ v, why }) => log('   · stays  ' + v.JobNumber + '  — ' + why, '#888'));
+        pl.stay.forEach(({ v, why }) => log('   · stays  ' + v.JobNumber + '  — ' + why, isClosed(v) ? '#888' : '#fb0'));
         log(pl.stayOpen ? '   ✋ ' + pl.p.source + ' will NOT be suspended: ' + pl.stayOpen + ' open visit(s) stay on it'
             : canSuspend(pl) ? '   ⏸ ' + pl.p.source + ' is ready to suspend (step 3)' : '   ⏸ ' + pl.p.source + ' will be suspended in step 3, once its visits are copied', pl.stayOpen ? '#fb0' : '#7cf');
     }
@@ -888,7 +899,7 @@
     const enable = (b, on) => { b.disabled = !on; b.style.opacity = on ? '1' : '0.45'; };
     function refreshButtons() {
         enable(previewBtn, !running);
-        tsvInput.disabled = noteInput.disabled = testOnly.disabled = running;
+        tsvInput.disabled = noteInput.disabled = cutoffInput.disabled = testOnly.disabled = running;
         const usable = (plan || []).filter(p => !p.block.length && allowed(p));
         enable(copyBtn, !running && usable.some(p => p.copy.length || p.done.some(d => d.diff.length)));
         enable(deleteBtn, !running && (deletable().length > 0 || suspendable().length > 0));
@@ -929,7 +940,7 @@
         const rules = document.createElement('div');
         rules.style.cssText = 'background:#2a1f14;border-left:3px solid ' + SCRIPT_COLOR + ';border-radius:4px;padding:8px 10px;margin-bottom:8px;line-height:1.5;color:#ecd9c6;';
         rules.innerHTML = 'One row per pair: <b>contract WITH the CPO</b> [tab] <b>contract WITH the visits</b><br>' +
-            '• Open visits move, including ones assigned but not yet sent. Completed, sent or started visits stay.<br>• A visit holding anything that cannot be copied is held back and the reason shown.<br>' +
+            '• Open visits move, including ones assigned but not yet sent. Completed, sent or started visits stay, and so do any scheduled before the cut-off date.<br>• A visit holding anything that cannot be copied is held back and the reason shown.<br>' +
             '• The old contract is suspended in step 3, unless open visits stay on it.<br>• Copies show you as the creator; notes keep the original author and time in their text.';
         tsvInput = document.createElement('textarea'); tsvInput.rows = 4; tsvInput.placeholder = 'PM0000579\tPM0000628';
         noteInput = document.createElement('textarea'); noteInput.rows = 2; noteInput.value = DEFAULT_NOTE;
@@ -941,13 +952,19 @@
         testOnly.addEventListener('change', refreshButtons);
         tl.append(testOnly, document.createTextNode('Test site only (live contracts can be previewed but not changed)'));
 
+        const cl = document.createElement('label'); cl.style.cssText = 'display:block;margin-bottom:8px;color:#aaa;';
+        cutoffInput = document.createElement('input'); cutoffInput.type = 'date'; cutoffInput.value = DEFAULT_CUTOFF;
+        cutoffInput.style.cssText = 'background:#0a0a1a;color:#eee;color-scheme:dark;border:1px solid #555;border-radius:4px;padding:4px 6px;margin-left:6px;font-family:monospace;font-size:12px;';
+        cutoffInput.addEventListener('input', () => { cutoff = cutoffInput.value; plan = null; refreshButtons(); setProgress('Cut-off changed. Run Preview again.'); });
+        cl.append(document.createTextNode('Only move visits scheduled on or after:'), cutoffInput);
+
         const controls = document.createElement('div'); controls.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;';
         previewBtn = mkBtn('1. Preview', '#08a', preview); copyBtn = mkBtn('2. Copy visits', '#1f7a5c', copyAll); deleteBtn = mkBtn('3. Delete originals + suspend', '#a22', deleteAll);
         stopBtn = mkBtn('Stop', '#555', () => { running = false; setProgress('Stopping after the current visit…'); });
         controls.append(previewBtn, copyBtn, deleteBtn, stopBtn, mkBtn('Forget history', '#333', forgetHistory));
         progressText = document.createElement('div'); progressText.style.cssText = 'color:#0fa;margin-bottom:6px;'; progressText.textContent = 'Paste rows, then Preview.';
         logArea = document.createElement('div'); logArea.style.cssText = 'flex:1;min-height:80px;overflow:auto;background:#0a0a1a;padding:8px;border-radius:4px;white-space:pre-wrap;word-break:break-word;';
-        c.append(head, rules, lab('Contract pairs:'), tsvInput, lab('Note added to the CPO contract\'s description:'), noteInput, tl, controls, progressText, logArea);
+        c.append(head, rules, lab('Contract pairs:'), tsvInput, lab('Note added to the CPO contract\'s description:'), noteInput, cl, tl, controls, progressText, logArea);
         panel.appendChild(c); document.body.appendChild(panel);
         refreshButtons();
         jlRegisterPanel(panel, SCRIPT_ID, SCRIPT_LABEL, SCRIPT_COLOR, SCRIPT_DESC);
