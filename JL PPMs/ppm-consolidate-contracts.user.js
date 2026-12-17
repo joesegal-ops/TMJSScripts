@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - PPM Consolidate Contracts (move open visits to the CPO contract)
 // @namespace    http://tampermonkey.net/
-// @version      1.2.0
+// @version      1.3.0
 // @description  Paste pairs of PPM contracts: the one WITH the CPO, and the one WITH the visits. Open, unstarted visits are recreated on the CPO contract (assets, tasks, assignee, tags, notes, attachments, references), each copy is verified field by field, and a dated consolidation note pointing to the old contract is added to the CPO contract's description. Completed or started visits stay where they are. Originals are only deleted in a separate, confirmed step, after their copy has been re-verified; the old contract is then suspended. Collapses into the shared JL dock.
 // @match        https://go.joblogic.com/PPMContract
 // @match        https://go.joblogic.com/PPMContract?*
@@ -100,7 +100,7 @@
     }
     // ===== end shared dock =====
 
-    const VERSION = '1.2.0';
+    const VERSION = '1.3.0';
     const SCRIPT_ID = 'ppm-consolidate';
     const SCRIPT_LABEL = '🔀 PPM Consolidate';
     const SCRIPT_COLOR = '#7a4b1f';
@@ -431,17 +431,40 @@
     }
 
     // Creates ONE visit, then identifies it as the only new job on the contract. Never re-sends the save.
-    async function createVisit(target, s) {
-        const before = new Set((await getVisits(target.UniqueId)).Visits.map(x => x.JobId));
+    const visitBody = (target, visit) => {
         const fd = new FormData();
-        fd.append('dataFile', new Blob([JSON.stringify({ PPMContractId: target.UniqueId, SiteId: target.SiteId, Visits: [buildVisit(s)] })], { type: 'application/json' }), 'dataFileBlob');
+        fd.append('dataFile', new Blob([JSON.stringify({ PPMContractId: target.UniqueId, SiteId: target.SiteId, Visits: [visit] })], { type: 'application/json' }), 'dataFileBlob');
+        return fd;
+    };
+    // Joblogic marks a visit Completed the moment it is CREATED with a past date, but not when an existing one is moved to a past date.
+    // So a visit dated today or earlier is created two days ahead, then given its real date by setVisitDate.
+    function createDate(startDate, now) {
+        const d = toDate(startDate), n = now || new Date(), two = x => String(x).padStart(2, '0');
+        if (d > new Date(n.getFullYear(), n.getMonth(), n.getDate())) return startDate;
+        const f = new Date(n.getFullYear(), n.getMonth(), n.getDate() + 2);
+        return two(f.getDate()) + '/' + two(f.getMonth() + 1) + '/' + f.getFullYear() + startDate.slice(10);
+    }
+    async function setVisitDate(target, jobId, startDate) {
+        const find = async () => (await getVisits(target.UniqueId)).Visits.find(x => x.JobId === jobId);
+        const v = await find();
+        if (!v) throw new Error('the copy is no longer on ' + target.PPMContractNumber);
+        if (v.StartDate === startDate) return;
+        // Empty Assets/Tasks means "no changes to them", not "remove them".
+        const visit = Object.assign(buildVisit({ v, assets: [] }), { Id: v.Id, JobId: v.JobId, StartDate: startDate, IsNew: false, Tasks: [] });
+        const r = await write('/api/Visit/SavePPMContractVisits', visitBody(target, visit));
+        for (let i = 0; i < 10; i++) { const x = await find(); if (x && x.StartDate === startDate) return; await sleep(1500); }
+        throw new Error(v.JobNumber + ' was created but its date is still ' + v.StartDate + ' instead of ' + startDate + ' (' + r.why + ')');
+    }
+    async function createVisit(target, s) {
+        const startDate = createDate(s.v.StartDate);
+        const before = new Set((await getVisits(target.UniqueId)).Visits.map(x => x.JobId));
         setLedger(s.v.JobId, { number: s.v.JobNumber, target: target.PPMContractNumber, state: 'sent', newJobId: null, newNumber: null });
-        const r = await write('/api/Visit/SavePPMContractVisits', fd);
+        const r = await write('/api/Visit/SavePPMContractVisits', visitBody(target, Object.assign(buildVisit(s), { StartDate: startDate })));
         for (let i = 0; i < 15; i++) {
             const fresh = (await getVisits(target.UniqueId)).Visits.filter(x => x.JobId && !before.has(x.JobId));
             if (fresh.length > 1) throw new Error('more than one new visit appeared on ' + target.PPMContractNumber + ' — is someone else editing it? Check it by hand');
             if (fresh.length === 1) {
-                if (!same(fresh[0].Description, s.v.Description) || fresh[0].StartDate !== s.v.StartDate) throw new Error('the new visit ' + fresh[0].JobNumber + ' is not the one sent — check it by hand');
+                if (!same(fresh[0].Description, s.v.Description) || fresh[0].StartDate !== startDate) throw new Error('the new visit ' + fresh[0].JobNumber + ' is not the one sent — check it by hand');
                 setLedger(s.v.JobId, { state: 'created', newJobId: fresh[0].JobId, newNumber: fresh[0].JobNumber });
                 return fresh[0];
             }
@@ -652,7 +675,9 @@
 
     async function suspendSource(pl) {
         const before = (await getVisits(pl.source.UniqueId)).Visits, open = before.filter(v => !isClosed(v));
-        if (open.length) throw new Error('not suspended, it still has open visits: ' + open.map(v => v.JobNumber).join(', '));
+        // Open visits may stay on it, but only the ones shown in the preview and the confirm box.
+        const surprise = open.filter(v => !pl.openLeft.some(o => o.JobId === v.JobId));
+        if (surprise.length) throw new Error('not suspended, it has open visits the preview did not show as staying: ' + surprise.map(v => v.JobNumber).join(', '));
         const now = freezeText(await getFreezeList(pl.source.UniqueId));
         if (now !== freezeText(pl.freeze)) throw new Error('not suspended, what it would freeze has changed since the preview (' + (now || 'nothing') + ') — run Preview again');
         await addDescriptionNote(pl.target, pl.p.source); // never suspend without the pointer on the CPO contract
@@ -660,7 +685,7 @@
         let c = null;
         for (let i = 0; i < 4; i++) { c = await findContract(pl.p.source); if (c && c.IsSuspended) break; await sleep(1500); }
         if (!c || !c.IsSuspended) throw new Error('Joblogic did not suspend it (' + r.why + ')');
-        const key = l => l.map(v => v.JobNumber + v.JobStatusDescription + v.CompletionDate).sort().join();
+        const key = l => l.map(v => v.JobNumber + (isClosed(v) ? v.JobStatusDescription + v.CompletionDate : '')).sort().join(); // open ones may show as frozen
         if (key((await getVisits(pl.source.UniqueId)).Visits) !== key(before)) throw new Error('suspended, but its visits changed — check ' + pl.p.source);
     }
 
@@ -736,9 +761,9 @@
             if (end && toDate(v.StartDate) > end) late++;
             out.copy.push({ v, s });
         }
-        out.stayOpen = out.stay.filter(({ v }) => !isClosed(v)).length + out.hold.length;
+        out.openLeft = out.stay.concat(out.hold).map(x => x.v).filter(v => !isClosed(v));
         out.freeze = await getFreezeList(source.UniqueId);
-        if (!out.stayOpen && freezeText(out.freeze)) out.warn.push('suspending ' + p.source + ' will freeze ' + freezeText(out.freeze));
+        if (freezeText(out.freeze)) out.warn.push('suspending ' + p.source + ' will freeze ' + freezeText(out.freeze));
         out.alerts = [...new Set(out.copy.filter(({ v }) => v.JobStatusId === 'R').flatMap(({ s }) => s.autoContacts.filter(c => alertsOn(c, /allocated/i)).map(contactName)))];
         if (out.alerts.length) out.warn.push('creating the assigned visits may send a "Job Allocated" alert to: ' + out.alerts.join(', '));
         if (late) out.warn.push(late + ' visit(s) fall after ' + p.target + '\'s end date (' + target.EndDate + '). Joblogic accepts them; extend the contract if needed.');
@@ -769,8 +794,8 @@
         if (plan) setProgress('Preview ready: ' + total('copy') + ' to copy, ' + total('hold') + ' held back, ' + deletable().length + ' original(s) ready to delete, ' + suspendable().length + ' contract(s) ready to suspend.');
     }
     const total = k => (plan || []).filter(p => !p.block.length).reduce((n, p) => n + p[k].length, 0);
-    // Nothing left on it that still has to move: every open visit has a matching copy (deleted first), the rest are closed.
-    const canSuspend = pl => !pl.block.length && !pl.stayOpen && !pl.copy.length && pl.done.every(d => !d.diff.length);
+    // Nothing left on it that still has to move. Open visits that stay (cut-off, held back) do not stop it: they are frozen with it.
+    const canSuspend = pl => !pl.block.length && !pl.copy.length && pl.done.every(d => !d.diff.length);
     const suspendable = () => (plan || []).filter(p => allowed(p) && canSuspend(p));
     const deletable = () => (plan || []).filter(p => !p.block.length && allowed(p)).reduce((l, p) => l.concat(p.done.filter(d => !d.diff.length).map(d => ({ pl: p, d }))), []);
 
@@ -784,8 +809,8 @@
         pl.done.forEach(({ v, led, diff }) => log('   ' + (diff.length ? '✗ copied but NOT matching  ' : '✓ already copied  ') + v.JobNumber + ' → ' + led.newNumber + (diff.length ? '\n       ' + diff.join('\n       ') : '  (original can be deleted)'), diff.length ? '#f55' : '#0fa'));
         pl.hold.forEach(({ v, why }) => log('   ✋ held   ' + v.JobNumber + '  ' + v.StartDate.slice(0, 10) + '  — ' + why, '#fb0'));
         pl.stay.forEach(({ v, why }) => log('   · stays  ' + v.JobNumber + '  — ' + why, isClosed(v) ? '#888' : '#fb0'));
-        log(pl.stayOpen ? '   ✋ ' + pl.p.source + ' will NOT be suspended: ' + pl.stayOpen + ' open visit(s) stay on it'
-            : canSuspend(pl) ? '   ⏸ ' + pl.p.source + ' is ready to suspend (step 3)' : '   ⏸ ' + pl.p.source + ' will be suspended in step 3, once its visits are copied', pl.stayOpen ? '#fb0' : '#7cf');
+        log(canSuspend(pl) ? '   ⏸ ' + pl.p.source + ' is ready to suspend (step 3)' : '   ⏸ ' + pl.p.source + ' will be suspended in step 3, once its visits are copied', '#7cf');
+        if (pl.openLeft.length) log('   ⚠ ' + pl.openLeft.length + ' open visit(s) will be left on it and frozen: ' + pl.openLeft.map(v => v.JobNumber).join(', '), '#fb0');
     }
 
     // =======================================================================
@@ -819,6 +844,7 @@
                         let nv = led && led.newJobId ? { JobId: led.newJobId, JobNumber: led.newNumber } : null;
                         if (!nv) { try { nv = await createVisit(pl.target, s); } catch (e) { unsure = true; throw e; } }
                         copied++;
+                        await setVisitDate(pl.target, nv.JobId, s.v.StartDate);
                         await copyJobDetails(s, nv.JobId);
                         await copyNotes(s, nv.JobId);
                         const diff = await verifyCopy(s, pl.target, nv.JobId);
@@ -850,7 +876,8 @@
         if (list.length && !confirm('PERMANENTLY DELETE ' + list.length + ' original visit(s)? This cannot be undone.\n\n' + list.slice(0, 25).map(({ d }) => d.v.JobNumber + '  (copy: ' + d.led.newNumber + ')').join('\n') + (list.length > 25 ? '\n… and ' + (list.length - 25) + ' more' : '') +
             (list.some(({ d }) => d.s.contacts.some(c => alertsOn(c, /cancel/i))) ? '\n\nNote: some have contacts with "Job Cancelled" alerts on. Whether a delete triggers one is not known.' : ''))) return;
         if (susp.length && !confirm('SUSPEND ' + susp.length + ' old contract(s)' + (list.length ? ' once their originals are deleted' : '') + '?\n\n' +
-            susp.map(p => p.p.source + '  (into ' + p.p.target + ')' + (freezeText(p.freeze) ? ' — freezes ' + freezeText(p.freeze) : '')).join('\n') + '\n\nThis can be undone with "Reactivate PPM Contract".')) return;
+            susp.map(p => p.p.source + '  (into ' + p.p.target + ')' + (freezeText(p.freeze) ? ' — freezes ' + freezeText(p.freeze) : '') +
+                (p.openLeft.length ? '\n     ⚠ ' + p.openLeft.length + ' OPEN visit(s) left on it: ' + p.openLeft.slice(0, 12).map(v => v.JobNumber + ' (' + v.StartDate.slice(0, 10) + ')').join(', ') + (p.openLeft.length > 12 ? '…' : '') : '')).join('\n') + '\n\nThis can be undone with "Reactivate PPM Contract", but that puts frozen jobs back as New Job and asks for a new start date.')) return;
         let ok = 0, bad = 0, paused = 0;
         const failed = new Set();
         await job('DELETING ORIGINALS AND SUSPENDING', async () => {
@@ -941,7 +968,7 @@
         rules.style.cssText = 'background:#2a1f14;border-left:3px solid ' + SCRIPT_COLOR + ';border-radius:4px;padding:8px 10px;margin-bottom:8px;line-height:1.5;color:#ecd9c6;';
         rules.innerHTML = 'One row per pair: <b>contract WITH the CPO</b> [tab] <b>contract WITH the visits</b><br>' +
             '• Open visits move, including ones assigned but not yet sent. Completed, sent or started visits stay, and so do any scheduled before the cut-off date.<br>• A visit holding anything that cannot be copied is held back and the reason shown.<br>' +
-            '• The old contract is suspended in step 3, unless open visits stay on it.<br>• Copies show you as the creator; notes keep the original author and time in their text.';
+            '• The old contract is suspended in step 3, even if open visits stay on it. Those are listed first.<br>• Copies show you as the creator; notes keep the original author and time in their text.';
         tsvInput = document.createElement('textarea'); tsvInput.rows = 4; tsvInput.placeholder = 'PM0000579\tPM0000628';
         noteInput = document.createElement('textarea'); noteInput.rows = 2; noteInput.value = DEFAULT_NOTE;
         [tsvInput, noteInput].forEach(t => { t.style.cssText = 'width:100%;box-sizing:border-box;background:#0a0a1a;color:#eee;border:1px solid #555;border-radius:4px;padding:8px;font-family:monospace;font-size:12px;resize:vertical;margin-bottom:8px;'; });
