@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - PPM Consolidate Contracts (move open visits to the CPO contract)
 // @namespace    http://tampermonkey.net/
-// @version      1.3.0
+// @version      1.4.0
 // @description  Paste pairs of PPM contracts: the one WITH the CPO, and the one WITH the visits. Open, unstarted visits are recreated on the CPO contract (assets, tasks, assignee, tags, notes, attachments, references), each copy is verified field by field, and a dated consolidation note pointing to the old contract is added to the CPO contract's description. Completed or started visits stay where they are. Originals are only deleted in a separate, confirmed step, after their copy has been re-verified; the old contract is then suspended. Collapses into the shared JL dock.
 // @match        https://go.joblogic.com/PPMContract
 // @match        https://go.joblogic.com/PPMContract?*
@@ -100,7 +100,7 @@
     }
     // ===== end shared dock =====
 
-    const VERSION = '1.3.0';
+    const VERSION = '1.4.0';
     const SCRIPT_ID = 'ppm-consolidate';
     const SCRIPT_LABEL = '🔀 PPM Consolidate';
     const SCRIPT_COLOR = '#7a4b1f';
@@ -232,11 +232,17 @@
         }
         return all.filter(n => !n.IsInherited && n.EntityType !== 1 && n.EntityType !== 2); // customer (1) / site (2) notes show on every job there anyway
     }
+    // The job's form rules. A new visit only gets the forms Joblogic's own rules add, so the rest are copied across.
     async function getForms(jobId) {
-        const t = await (await read('/companyform/JobFormsSearch', { method: 'POST', body: form([['jobId', jobId], ['pageIndex', 1], ['pageSize', 200], ['orderBy', 1], ['searchTerm', '']]) })).text();
-        if (t.trim()[0] !== '{' && t.trim()[0] !== '[') throw new Error('could not read the job forms');
-        return (t.match(/"FormName":"(?:[^"\\]|\\.)*"/g) || []).map(s => s.slice(12, -1)).sort();
+        const d = await readJson('/companyform/JobFormsSearch', [['jobId', jobId], ['pageIndex', 1], ['pageSize', 200], ['orderBy', 1], ['searchTerm', '']]);
+        const l = d.AdditionalData && (Array.isArray(d.AdditionalData) ? d.AdditionalData : d.AdditionalData.Forms);
+        if (!Array.isArray(l) || l.some(f => !f.FormUniqueGuid)) throw new Error('could not read the job forms');
+        return l;
     }
+    // One entry per form: Joblogic sometimes attaches the same form twice, and a second blank copy cannot be added (or matter).
+    const showOn = f => (f.ShowOnRules || []).map(x => (x && typeof x === 'object' ? x.TypeId : x)).sort((a, b) => a - b).join(','); // [{TypeId:2},...] -> "2,3"
+    const formKey = f => [f.FormUniqueGuid, showOn(f), !!f.IsRequired, !!f.IsRequiredOnAsset].join('|');
+    const formSet = l => [...new Map(l.map(f => [f.FormUniqueGuid, formKey(f)])).values()].sort();
     async function getAssets(jobId) {
         const all = new Map();
         for (let page = 1; page <= 40; page++) {
@@ -386,7 +392,9 @@
         if (s.assets.map(aKey).sort().join('\n') !== t.assets.map(aKey).sort().join('\n')) d.push('assets (' + s.assets.length + ' vs ' + t.assets.length + ', or their details)');
         const tKey = x => [x.TaskId, norm(x.Summary), !!x.IsMandatory, (x.SubTasks || []).length].join('|');
         if ((s.v.Tasks || []).map(tKey).sort().join('\n') !== (t.v.Tasks || []).map(tKey).sort().join('\n')) d.push('tasks');
-        if (s.forms.join('\n') !== t.forms.join('\n')) d.push('assigned job forms (' + s.forms.length + ' vs ' + t.forms.length + ')');
+        const sf = formSet(s.forms), tf = formSet(t.forms), nameOf = k => ((s.forms.concat(t.forms)).find(f => formKey(f) === k) || {}).FormName;
+        const lost = sf.filter(k => tf.indexOf(k) < 0), extra = tf.filter(k => sf.indexOf(k) < 0);
+        if (lost.length || extra.length) d.push('job forms' + (lost.length ? ' missing or different: ' + lost.map(nameOf).join(', ') : '') + (extra.length ? (lost.length ? ';' : '') + ' extra on the copy: ' + extra.map(nameOf).join(', ') : ''));
         s.notes.forEach(n => {
             const hit = t.notes.find(x => same(x.NoteText, copiedText(n, s.v.JobNumber)));
             const names = x => (x.Attachments || []).map(a => a.FileName).sort().join('|');
@@ -512,6 +520,28 @@
             }
             const r = await write('/Note/AddNote', fd);
             if (!r.ok) throw new Error('note not added to the copy: ' + r.why);
+        }
+    }
+
+    async function copyForms(s, newJobId) {
+        const have = await getForms(newJobId);
+        for (const f of s.forms) {
+            if (have.some(x => formKey(x) === formKey(f))) continue;
+            const old = have.find(x => x.FormUniqueGuid === f.FormUniqueGuid);
+            const rule = [['jobId', newJobId], ['showOnRules', showOn(f)], ['isRequired', String(!!f.IsRequired)]];
+            let id = old && old.Id;
+            if (!old) {
+                const r = await write('/companyform/AddFormRuleByJobId', form(rule.concat([['formUniqueGuid', f.FormUniqueGuid]])));
+                if (!r.ok) throw new Error('form "' + f.FormName + '" not added to the copy: ' + r.why);
+                id = ((r.json.AdditionalData || {}).CreatedForm || {}).Id;
+            }
+            // Adding cannot set "Required on asset", and a form Joblogic attached itself may have other settings: change the rule.
+            if (old || f.IsRequiredOnAsset) {
+                if (!id) throw new Error('form "' + f.FormName + '" added, but its settings could not be set');
+                const r = await write('/companyform/ChangeFormRuleById', form(rule.concat([['defaultCompanyFormId', (old && old.DefaultCompanyFormId) || ''], ['companyFormId', id], ['isRequiredOnAsset', String(!!f.IsRequiredOnAsset)]])));
+                if (!r.ok) throw new Error('settings of form "' + f.FormName + '" not copied: ' + r.why);
+            }
+            have.push(f);
         }
     }
 
@@ -847,6 +877,7 @@
                         await setVisitDate(pl.target, nv.JobId, s.v.StartDate);
                         await copyJobDetails(s, nv.JobId);
                         await copyNotes(s, nv.JobId);
+                        await copyForms(s, nv.JobId);
                         const diff = await verifyCopy(s, pl.target, nv.JobId);
                         if (diff.length) throw new Error('copied to ' + nv.JobNumber + ' but it does not match, so the original is kept:\n       ' + diff.join('\n       '));
                         ok++; log('   ✓ ' + label + ' → ' + nv.JobNumber + '  verified', '#0fa');
@@ -967,7 +998,7 @@
         const rules = document.createElement('div');
         rules.style.cssText = 'background:#2a1f14;border-left:3px solid ' + SCRIPT_COLOR + ';border-radius:4px;padding:8px 10px;margin-bottom:8px;line-height:1.5;color:#ecd9c6;';
         rules.innerHTML = 'One row per pair: <b>contract WITH the CPO</b> [tab] <b>contract WITH the visits</b><br>' +
-            '• Open visits move, including ones assigned but not yet sent. Completed, sent or started visits stay, and so do any scheduled before the cut-off date.<br>• A visit holding anything that cannot be copied is held back and the reason shown.<br>' +
+            '• Open visits move with their notes, assets, tasks and job forms, including ones assigned but not yet sent. Completed, sent or started visits stay, and so do any scheduled before the cut-off date.<br>• A visit holding anything that cannot be copied is held back and the reason shown.<br>' +
             '• The old contract is suspended in step 3, even if open visits stay on it. Those are listed first.<br>• Copies show you as the creator; notes keep the original author and time in their text.';
         tsvInput = document.createElement('textarea'); tsvInput.rows = 4; tsvInput.placeholder = 'PM0000579\tPM0000628';
         noteInput = document.createElement('textarea'); noteInput.rows = 2; noteInput.value = DEFAULT_NOTE;
